@@ -40,20 +40,20 @@ export function makeLog(
 /**
  * Agent 1 — StockAgent helpers
  */
-export function getExpiryAlerts(inventory: MedicineItem[]) {
+export function getExpiryAlerts(inventory: MedicineItem[], fromDate: Date = REF_TODAY) {
   const expiring30 = inventory.filter((m) => {
-    const d = daysUntilDate(m.expiryDate);
+    const d = daysUntilDate(m.expiryDate, fromDate);
     return d >= 0 && d <= 30;
   });
   const expiring60 = inventory.filter((m) => {
-    const d = daysUntilDate(m.expiryDate);
+    const d = daysUntilDate(m.expiryDate, fromDate);
     return d > 30 && d <= 60;
   });
   const expiring90 = inventory.filter((m) => {
-    const d = daysUntilDate(m.expiryDate);
+    const d = daysUntilDate(m.expiryDate, fromDate);
     return d > 60 && d <= 90;
   });
-  const expired = inventory.filter((m) => daysUntilDate(m.expiryDate) < 0);
+  const expired = inventory.filter((m) => daysUntilDate(m.expiryDate, fromDate) < 0);
   const lowStock = inventory.filter((m) => m.stockQty <= m.reorderLevel);
 
   return { expired, expiring30, expiring60, expiring90, lowStock };
@@ -122,11 +122,21 @@ export function parseBillingMessage(
 
     if (!hit) continue;
 
-    // Look for qty near medicine name
+    // Prefer explicit qty/strip/patta phrasing over dosage numbers
     const escaped = firstToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const qtyRegex = new RegExp(`${escaped}[^\\d]{0,18}(\\d{1,3})`, 'i');
-    const qtyMatch = lower.match(qtyRegex);
-    let qty = qtyMatch ? Number(qtyMatch[1]) : 1;
+    const explicitQtyRegex = new RegExp(
+      `${escaped}[^,\\n]{0,28}?(\\d{1,3})\\s*(?:qty|pcs|strip|strips|patta|tab|tabs|cap|caps)`,
+      'i'
+    );
+    const explicitMatch = lower.match(explicitQtyRegex);
+    let qty = explicitMatch ? Number(explicitMatch[1]) : 1;
+
+    if (!explicitMatch) {
+      const qtyRegex = new RegExp(`${escaped}[^\\d]{0,12}(\\d{1,2})(?!\\s*(?:mg|ml|iu))`, 'i');
+      const qtyMatch = lower.match(qtyRegex);
+      if (qtyMatch) qty = Number(qtyMatch[1]);
+    }
+
     if (lower.includes('ek patta') && lower.indexOf('ek patta') > lower.indexOf(firstToken)) {
       qty = 1;
     } else if (
@@ -148,14 +158,14 @@ export function parseBillingMessage(
 
   if (matchedItems.length === 0) return null;
 
-  const paymentMode: ParsedBillPayload['paymentMode'] = lower.includes('udhari') ||
-    lower.includes('credit')
-    ? 'CREDIT'
-    : lower.includes('cash')
-      ? 'CASH'
-      : lower.includes('card')
-        ? 'CARD'
-        : 'UPI';
+  const paymentMode: ParsedBillPayload['paymentMode'] =
+    lower.includes('udhari') || lower.includes('credit')
+      ? 'CREDIT'
+      : lower.includes('cash')
+        ? 'CASH'
+        : lower.includes('card')
+          ? 'CARD'
+          : 'UPI';
 
   return {
     patientName,
@@ -215,7 +225,7 @@ export function buildPurchaseConfirmationText(payload: ParsedPurchasePayload): s
     '',
     '⚠️ *DB not updated yet.* Confirm below to trigger *StockAgent* & *LedgerAgent*:',
   ]
-    .filter((line) => line !== undefined)
+    .filter((line) => line.length > 0 || line === '')
     .join('\n');
 }
 
