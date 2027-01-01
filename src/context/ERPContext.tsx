@@ -1,4 +1,12 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
+import {
+  collection,
+  doc,
+  onSnapshot,
+  setDoc,
+  type Firestore,
+} from 'firebase/firestore';
+import { getApps, initializeApp } from 'firebase/app';
 import samplePurchaseBillImg from '../assets/sample-purchase-bill.jpg';
 import {
   createInitialDemoDataset,
@@ -56,6 +64,7 @@ interface CreateBillInput {
 interface ERPContextValue {
   medicalId: string;
   dataset: TenantDataset;
+  firestoreSynced: boolean;
   toasts: ToastNotice[];
   dismissToast: (id: string) => void;
   pushToast: (toast: Omit<ToastNotice, 'id'>) => void;
@@ -114,6 +123,37 @@ interface ERPContextValue {
 
 const ERPContext = createContext<ERPContextValue | null>(null);
 
+function getOptionalFirestore(): Firestore | null {
+  try {
+    const apiKey = import.meta.env.VITE_FIREBASE_API_KEY;
+    const projectId = import.meta.env.VITE_FIREBASE_PROJECT_ID;
+    if (!apiKey || !projectId) return null;
+
+    const app =
+      getApps().length > 0
+        ? getApps()[0]
+        : initializeApp({
+            apiKey,
+            authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+            projectId,
+            storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+            messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+            appId: import.meta.env.VITE_FIREBASE_APP_ID,
+          });
+
+    return initializeFirestoreOrGet(app);
+  } catch {
+    return null;
+  }
+}
+
+function initializeFirestoreOrGet(app: ReturnType<typeof initializeApp>): Firestore {
+  // Lazy import avoids circular issues if bundler tree-shakes
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { getFirestore } = require('firebase/firestore') as typeof import('firebase/firestore');
+  return getFirestore(app);
+}
+
 function loadDataset(medicalId: string): TenantDataset {
   try {
     const raw = localStorage.getItem(`${STORAGE_PREFIX}${medicalId}`);
@@ -126,20 +166,160 @@ function loadDataset(medicalId: string): TenantDataset {
   return createInitialDemoDataset();
 }
 
+function matchMedicineIndex(inventory: MedicineItem[], item: { medicineId?: string; name: string }): number {
+  if (item.medicineId) {
+    const byId = inventory.findIndex((m) => m.id === item.medicineId);
+    if (byId >= 0) return byId;
+  }
+  const normalizedName = item.name.trim().toLowerCase();
+  const exactIdx = inventory.findIndex((m) => m.name.trim().toLowerCase() === normalizedName);
+  if (exactIdx >= 0) return exactIdx;
+
+  const tokens = normalizedName.split(/\s+/).filter((t) => t.length > 2);
+  if (tokens.length >= 2) {
+    return inventory.findIndex((m) => {
+      const target = m.name.toLowerCase();
+      return tokens.every((tok) => target.includes(tok));
+    });
+  }
+  return -1;
+}
+
 export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const medicalId = import.meta.env.VITE_DEFAULT_MEDICAL_ID || DEMO_MEDICAL_ID;
   const [dataset, setDataset] = useState<TenantDataset>(() => loadDataset(medicalId));
+  const [firestoreSynced, setFirestoreSynced] = useState(false);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
 
+  const toastTimersRef = useRef>>(new Map());
+  const dbRef = useRef<Firestore | null>(null);
+  const hydratingRef = useRef(false);
+
+  // Persist locally & optionally mirror root tenant state to Firestore when configured
   useEffect(() => {
     try {
       localStorage.setItem(`${STORAGE_PREFIX}${medicalId}`, JSON.stringify(dataset));
     } catch {
       // Storage quota exceeded — ignore safely
     }
+
+    const db = dbRef.current;
+    if (!db || hydratingRef.current) return;
+
+    const rootRef = doc(db, 'medicals', medicalId);
+    setDoc(
+      rootRef,
+      {
+        medicalId,
+        profile: dataset.tenant.profile,
+        allowedWhatsAppNumbers: dataset.tenant.allowedWhatsAppNumbers,
+        whatsappConfig: {
+          phoneNumberId: dataset.tenant.whatsappConfig?.phoneNumberId || '',
+          wabaId: dataset.tenant.whatsappConfig?.wabaId || '',
+          webhookVerifyToken: dataset.tenant.whatsappConfig?.webhookVerifyToken || '',
+        },
+        agentSettings: dataset.tenant.agentSettings,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    ).catch(() => {
+      // Rules/auth may block unauthenticated client writes until signed in
+    });
   }, [dataset, medicalId]);
 
+  // Subscribe to Firestore collections under medicals/{medicalId}/... when env is present
+  useEffect(() => {
+    const db = getOptionalFirestore();
+    dbRef.current = db;
+    if (!db) {
+      setFirestoreSynced(false);
+      return;
+    }
+
+    const unsubs: Array<() => void> = [];
+    const rootDocRef = doc(db, 'medicals', medicalId);
+
+    unsubs.push(
+      onSnapshot(
+        rootDocRef,
+        (snap) => {
+          if (!snap.exists()) return;
+          const data = snap.data() as Partial<MedicalTenant> & { profile?: MedicalTenant['profile'] };
+          hydratingRef.current = true;
+          setDataset((prev) => ({
+            ...prev,
+            tenant: {
+              ...prev.tenant,
+              profile: data.profile ? { ...prev.tenant.profile, ...data.profile } : prev.tenant.profile,
+              allowedWhatsAppNumbers: Array.isArray(data.allowedWhatsAppNumbers)
+                ? data.allowedWhatsAppNumbers
+                : prev.tenant.allowedWhatsAppNumbers,
+              agentSettings: data.agentSettings
+                ? { ...prev.tenant.agentSettings, ...data.agentSettings }
+                : prev.tenant.agentSettings,
+            },
+          }));
+          setFirestoreSynced(true);
+          setTimeout(() => {
+            hydratingRef.current = false;
+          }, 0);
+        },
+        () => {
+          setFirestoreSynced(false);
+        }
+      )
+    );
+
+    const mirrorCollection = <T,>(
+      subPath: string,
+      apply: (prev: TenantDataset, items: T[]) => TenantDataset
+    ) => {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'medicals', medicalId, subPath),
+          (snap) => {
+            if (snap.empty) return;
+            const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as unknown as T);
+            hydratingRef.current = true;
+            setDataset((prev) => apply(prev, items));
+            setFirestoreSynced(true);
+            setTimeout(() => {
+              hydratingRef.current = false;
+            }, 0);
+          },
+          () => {
+            // Keep local fallback if rules block read before auth
+          }
+        )
+      );
+    };
+
+    mirrorCollection<MedicineItem>('inventory', (prev, items) => ({ ...prev, inventory: items }));
+    mirrorCollection<BillRecord>('bills', (prev, items) => ({ ...prev, bills: items }));
+    mirrorCollection<PendingConfirmation>('pending_confirmations', (prev, items) => ({
+      ...prev,
+      pendingConfirmations: items,
+    }));
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [medicalId]);
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
+
   const dismissToast = useCallback((id: string) => {
+    const existing = toastTimersRef.current.get(id);
+    if (existing) {
+      clearTimeout(existing);
+      toastTimersRef.current.delete(id);
+    }
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
@@ -147,9 +327,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (toast: Omit<ToastNotice, 'id'>) => {
       const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
       setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
-      setTimeout(() => {
+      const timer = setTimeout(() => {
+        toastTimersRef.current.delete(id);
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, 4200);
+      toastTimersRef.current.set(id, timer);
     },
     []
   );
@@ -186,7 +368,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         billNo: `INV-2027-${String(billSeq).padStart(4, '0')}`,
         type: 'SALE',
         patientName: input.patientName.trim() || 'Walk-in Patient',
-        patientPhone: input.patientPhone.replace(/\D/g, '') || '919800000000',
+        patientPhone: input.patientPhone.replace(/\D/g, '') || '',
         doctorName: input.doctorName?.trim() || undefined,
         items: input.items,
         subtotal,
@@ -201,7 +383,6 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
 
       setDataset((prev) => {
-        // 1. Deduct stock via StockAgent
         const nextInventory = prev.inventory.map((med) => {
           const line = input.items.find((i) => i.medicineId === med.id);
           if (!line) return med;
@@ -211,12 +392,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           };
         });
 
-        // 2. Post to customer ledger via LedgerAgent
         let nextLedgers = [...prev.ledgers];
         const existingIdx = nextLedgers.findIndex(
           (l) =>
             l.type === 'CUSTOMER' &&
-            (l.phone === bill.patientPhone ||
+            ((bill.patientPhone && l.phone === bill.patientPhone) ||
               l.partyName.toLowerCase() === bill.patientName.toLowerCase())
         );
 
@@ -266,9 +446,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ];
         }
 
-        // 3. Optionally send PDF message into WhatsApp chat
         let nextChats = prev.chats;
-        if (input.sendToWhatsApp !== false) {
+        if (input.sendToWhatsApp !== false && bill.patientPhone) {
           const summaryMsg: ChatMessage = {
             id: `msg-${Date.now()}-bill`,
             sender: 'BillingAgent',
@@ -323,7 +502,6 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         }
 
-        // 4. Agent logs
         let nextAgents = appendAgentLog(
           prev.agents,
           'BillingAgent',
@@ -445,28 +623,25 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [pushToast]
   );
 
-  const adjustStock = useCallback(
-    (medicineId: string, delta: number, reason: string) => {
-      setDataset((prev) => {
-        const target = prev.inventory.find((m) => m.id === medicineId);
-        if (!target) return prev;
-        return {
-          ...prev,
-          inventory: prev.inventory.map((m) =>
-            m.id === medicineId ? { ...m, stockQty: Math.max(0, m.stockQty + delta) } : m
-          ),
-          agents: appendAgentLog(
-            prev.agents,
-            'StockAgent',
-            'INFO',
-            `Adjusted ${target.name} by ${delta >= 0 ? `+${delta}` : delta} (${reason}).`,
-            medicineId
-          ),
-        };
-      });
-    },
-    []
-  );
+  const adjustStock = useCallback((medicineId: string, delta: number, reason: string) => {
+    setDataset((prev) => {
+      const target = prev.inventory.find((m) => m.id === medicineId);
+      if (!target) return prev;
+      return {
+        ...prev,
+        inventory: prev.inventory.map((m) =>
+          m.id === medicineId ? { ...m, stockQty: Math.max(0, m.stockQty + delta) } : m
+        ),
+        agents: appendAgentLog(
+          prev.agents,
+          'StockAgent',
+          'INFO',
+          `Adjusted ${target.name} by ${delta >= 0 ? `+${delta}` : delta} (${reason}).`,
+          medicineId
+        ),
+      };
+    });
+  }, []);
 
   const recordLedgerPayment = useCallback(
     (ledgerId: string, amount: number, mode: LedgerTransaction['mode'], note?: string) => {
@@ -542,20 +717,55 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (taskId: string) => {
       const task = dataset.pendingConfirmations.find((t) => t.id === taskId);
       if (!task || task.status !== 'PENDING') return;
+      const actorRole = dataset.tenant.profile.ownerName ? 'OWNER' : 'AUTHORIZED_STAFF';
 
       if (task.actionType === 'PURCHASE_UPDATE') {
         const payload = task.parsedPayload as ParsedPurchasePayload;
         const now = new Date().toISOString();
 
         setDataset((prev) => {
-          // 1. Update inventory quantities via StockAgent
-          let nextInventory = [...prev.inventory];
+          const nextInventory = [...prev.inventory];
+          let supplierLedgerId = '';
+
+          const supIdx = prev.ledgers.findIndex(
+            (l) =>
+              l.type === 'SUPPLIER' &&
+              l.partyName.toLowerCase().includes(payload.supplierName.split(' ')[0].toLowerCase())
+          );
+
+          const nextLedgers = [...prev.ledgers];
+          const tx: LedgerTransaction = {
+            id: `tx-pur-${Date.now()}`,
+            debit: 0,
+            credit: payload.grandTotal,
+            billRef: payload.invoiceNo,
+            date: now,
+            mode: 'CREDIT',
+            note: `Auto-posted via WhatsApp OCR (${task.id})`,
+          };
+
+          if (supIdx >= 0) {
+            supplierLedgerId = nextLedgers[supIdx].id;
+            nextLedgers[supIdx] = {
+              ...nextLedgers[supIdx],
+              balance: Number((nextLedgers[supIdx].balance + payload.grandTotal).toFixed(2)),
+              transactions: [tx, ...nextLedgers[supIdx].transactions],
+            };
+          } else {
+            supplierLedgerId = `led-sup-${Date.now()}`;
+            nextLedgers.unshift({
+              id: supplierLedgerId,
+              partyName: payload.supplierName,
+              type: 'SUPPLIER',
+              phone: payload.supplierPhone || '',
+              gstin: payload.supplierGstin,
+              balance: payload.grandTotal,
+              transactions: [tx],
+            });
+          }
+
           payload.items.forEach((pItem) => {
-            const idx = nextInventory.findIndex(
-              (m) =>
-                m.id === pItem.medicineId ||
-                m.name.toLowerCase().includes(pItem.name.split(' ')[0].toLowerCase())
-            );
+            const idx = matchMedicineIndex(nextInventory, pItem);
             if (idx >= 0) {
               nextInventory[idx] = {
                 ...nextInventory[idx],
@@ -579,52 +789,17 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 gstPercent: pItem.gstPercent,
                 stockQty: pItem.qty,
                 reorderLevel: 20,
-                supplierId: 'led-apollo',
+                supplierId: supplierLedgerId,
               });
             }
           });
 
-          // 2. Update supplier ledger via LedgerAgent
-          let nextLedgers = [...prev.ledgers];
-          const supIdx = nextLedgers.findIndex(
-            (l) =>
-              l.type === 'SUPPLIER' &&
-              l.partyName.toLowerCase().includes(payload.supplierName.split(' ')[0].toLowerCase())
-          );
-          const tx: LedgerTransaction = {
-            id: `tx-pur-${Date.now()}`,
-            debit: 0,
-            credit: payload.grandTotal,
-            billRef: payload.invoiceNo,
-            date: now,
-            mode: 'CREDIT',
-            note: `Auto-posted via WhatsApp OCR (${task.id})`,
-          };
-          if (supIdx >= 0) {
-            nextLedgers[supIdx] = {
-              ...nextLedgers[supIdx],
-              balance: Number((nextLedgers[supIdx].balance + payload.grandTotal).toFixed(2)),
-              transactions: [tx, ...nextLedgers[supIdx].transactions],
-            };
-          } else {
-            nextLedgers.unshift({
-              id: `led-sup-${Date.now()}`,
-              partyName: payload.supplierName,
-              type: 'SUPPLIER',
-              phone: payload.supplierPhone || '911126814400',
-              gstin: payload.supplierGstin,
-              balance: payload.grandTotal,
-              transactions: [tx],
-            });
-          }
-
-          // 3. Store Purchase Bill
           const purchaseBill: BillRecord = {
             id: `bill-pur-${Date.now()}`,
             billNo: payload.invoiceNo,
             type: 'PURCHASE',
             patientName: payload.supplierName,
-            patientPhone: payload.supplierPhone || '911126814400',
+            patientPhone: payload.supplierPhone || '',
             items: payload.items.map((it) => ({
               medicineId: it.medicineId || it.name,
               name: it.name,
@@ -646,10 +821,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             createdAt: now,
           };
 
-          // 4. Mark confirmation CONFIRMED & reply in WhatsApp
           const nextPending = prev.pendingConfirmations.map((p) =>
             p.id === taskId
-              ? { ...p, status: 'CONFIRMED' as const, resolvedAt: now, resolvedBy: 'OWNER' }
+              ? { ...p, status: 'CONFIRMED' as const, resolvedAt: now, resolvedBy: actorRole }
               : p
           );
 
@@ -676,7 +850,6 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               : c
           );
 
-          // 5. Log across agents
           let nextAgents = appendAgentLog(
             prev.agents,
             'StockAgent',
@@ -697,7 +870,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             nextAgents,
             'SupervisorAgent',
             'INFO',
-            `Closed confirmation task ${taskId} after owner approval.`,
+            `Closed confirmation task ${taskId} after approval.`,
             taskId,
             true
           );
@@ -762,18 +935,19 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...prev,
           pendingConfirmations: prev.pendingConfirmations.map((p) =>
             p.id === taskId
-              ? { ...p, status: 'CONFIRMED', resolvedAt: now, resolvedBy: 'OWNER' }
+              ? { ...p, status: 'CONFIRMED', resolvedAt: now, resolvedBy: actorRole }
               : p
           ),
         }));
       }
     },
-    [createSaleBill, dataset.inventory, dataset.pendingConfirmations, pushToast]
+    [createSaleBill, dataset.inventory, dataset.pendingConfirmations, dataset.tenant.profile.ownerName, pushToast]
   );
 
   const rejectPendingTask = useCallback(
     (taskId: string) => {
       const now = new Date().toISOString();
+      const actorRole = dataset.tenant.profile.ownerName ? 'OWNER' : 'AUTHORIZED_STAFF';
       setDataset((prev) => {
         const task = prev.pendingConfirmations.find((p) => p.id === taskId);
         if (!task) return prev;
@@ -781,7 +955,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ...prev,
           pendingConfirmations: prev.pendingConfirmations.map((p) =>
             p.id === taskId
-              ? { ...p, status: 'REJECTED', resolvedAt: now, resolvedBy: 'OWNER' }
+              ? { ...p, status: 'REJECTED', resolvedAt: now, resolvedBy: actorRole }
               : p
           ),
           chats: prev.chats.map((c) =>
@@ -816,7 +990,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       pushToast({ title: `Task ${taskId} rejected`, tone: 'warning' });
     },
-    [pushToast]
+    [dataset.tenant.profile.ownerName, pushToast]
   );
 
   const toggleAgentStatus = useCallback((agentId: string) => {
@@ -881,13 +1055,16 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [pushToast]
   );
 
-  const removeDynamicAgent = useCallback((agentId: string) => {
-    setDataset((prev) => ({
-      ...prev,
-      agents: prev.agents.filter((a) => a.id !== agentId || !a.isDynamic),
-    }));
-    pushToast({ title: 'Dynamic sub-agent removed', tone: 'info' });
-  }, [pushToast]);
+  const removeDynamicAgent = useCallback(
+    (agentId: string) => {
+      setDataset((prev) => ({
+        ...prev,
+        agents: prev.agents.filter((a) => a.id !== agentId || !a.isDynamic),
+      }));
+      pushToast({ title: 'Dynamic sub-agent removed', tone: 'info' });
+    },
+    [pushToast]
+  );
 
   const runRefillReminderSweep = useCallback(() => {
     const dueBills = dataset.bills.filter(
@@ -909,7 +1086,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const now = new Date().toISOString();
     setDataset((prev) => {
-      let nextChats = [...prev.chats];
+      const nextChats = [...prev.chats];
       const nextBills = prev.bills.map((bill) => {
         const hit = dueBills.find((d) => d.id === bill.id);
         if (!hit) return bill;
@@ -939,7 +1116,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             lastTimestamp: now,
             messages: [...nextChats[cIdx].messages, msg],
           };
-        } else {
+        } else if (bill.patientPhone) {
           nextChats.unshift({
             contactPhone: bill.patientPhone,
             contactName: bill.patientName,
@@ -1010,7 +1187,6 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ),
       }));
 
-      // If inbound from allowed staff and AI is NOT paused, attempt natural-language billing parse!
       if (asInbound && isAllowed && chat && !chat.aiPaused && dataset.tenant.agentSettings.autoReplyEnabled) {
         const parsed = parseBillingMessage(trimmed, dataset.inventory);
         if (parsed) {
@@ -1078,10 +1254,19 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const simulatePurchasePhotoWorkflow = useCallback(() => {
     const now = new Date().toISOString();
     const taskId = `TASK-PUR-${String(Date.now()).slice(-3)}`;
+    const ownerEntry =
+      dataset.tenant.allowedWhatsAppNumbers.find((n) => n.active) ||
+      dataset.chats.find((c) => c.isAllowedStaff);
+    const requesterPhone = ownerEntry?.phone || '';
+    const requesterName =
+      ('name' in (ownerEntry || {}) ? (ownerEntry as AllowedWhatsAppNumber).name : undefined) ||
+      dataset.tenant.profile.ownerName ||
+      'Authorized Staff';
+
     const payload: ParsedPurchasePayload = {
       supplierName: 'Apollo Pharma Distributors Pvt Ltd',
       supplierGstin: '07AABCA4821D1Z5',
-      supplierPhone: '911126814400',
+      supplierPhone: '',
       invoiceNo: `AP/2027/${String(Date.now()).slice(-4)}`,
       invoiceDate: '2027-01-01',
       sourceImageUrl: samplePurchaseBillImg,
@@ -1119,8 +1304,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const task: PendingConfirmation = {
       id: taskId,
-      requestedByPhone: '919820144510',
-      requestedByName: 'Rajendra Sharma (OWNER)',
+      requestedByPhone: requesterPhone,
+      requestedByName: requesterName,
       agentName: 'WhatsAppAgent',
       actionType: 'PURCHASE_UPDATE',
       parsedPayload: payload,
@@ -1132,7 +1317,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const inboundMsg: ChatMessage = {
       id: `msg-sim-img-${Date.now()}`,
-      sender: '919820144510',
+      sender: requesterPhone || 'OWNER',
       text: 'ye purchase bill hai, ledger aur stock update karo',
       mediaUrl: samplePurchaseBillImg,
       mediaCaption: 'ye purchase bill hai, ledger aur stock update karo',
@@ -1163,7 +1348,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...prev,
       pendingConfirmations: [task, ...prev.pendingConfirmations],
       chats: prev.chats.map((c) =>
-        c.contactPhone === '919820144510'
+        c.contactPhone === requesterPhone
           ? {
               ...c,
               lastMessage: `⏳ Confirm purchase ${payload.invoiceNo}`,
@@ -1188,21 +1373,24 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       description: `Confirm ${taskId} in WhatsApp or AI Hub to update DB`,
       tone: 'info',
     });
-  }, [pushToast]);
+  }, [dataset.chats, dataset.tenant.allowedWhatsAppNumbers, dataset.tenant.profile.ownerName, pushToast]);
 
   const simulateVoiceNoteBillingWorkflow = useCallback(
     (customText?: string) => {
       const sample =
         customText ||
         'Patient Rajesh, Dolo 650 10 qty, Amlodipine 15 qty (15 din BP ki dawai)';
-      sendChatMessage('919820199123', sample, true);
+      const targetChat =
+        dataset.chats.find((c) => c.isAllowedStaff) || dataset.chats[0];
+      if (!targetChat) return;
+      sendChatMessage(targetChat.contactPhone, sample, true);
       pushToast({
         title: 'Voice Note processed (Workflow B)',
         description: 'WhatsAppAgent parsed items & triggered BillingAgent PDF',
         tone: 'success',
       });
     },
-    [pushToast, sendChatMessage]
+    [dataset.chats, pushToast, sendChatMessage]
   );
 
   const updateTenant = useCallback((updater: (prev: MedicalTenant) => MedicalTenant) => {
@@ -1251,6 +1439,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       value={{
         medicalId,
         dataset,
+        firestoreSynced,
         toasts,
         dismissToast,
         pushToast,
