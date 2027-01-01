@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -31,20 +31,43 @@ export const SettingsPage: React.FC = () => {
   const [newName, setNewName] = useState('');
   const [newRole, setNewRole] = useState<StaffRole>('STAFF');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
-  const handleCopy = (val: string, key: string) => {
-    navigator.clipboard?.writeText(val);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 1600);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = async (val: string, key: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(val);
+      }
+      setCopiedKey(key);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedKey(null);
+      }, 1600);
+    } catch {
+      pushToast({ title: 'Copy failed', description: 'Clipboard permission denied', tone: 'warning' });
+    }
   };
 
   const handleAddStaff = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = newPhone.replace(/\D/g, '');
-    if (cleaned.length < 10 || !newName.trim()) return;
+    const trimmedName = newName.trim();
+    if (cleaned.length < 10 || !trimmedName) return;
+
+    const alreadyExists = tenant.allowedWhatsAppNumbers.some((n) => n.phone === cleaned);
     addAllowedNumber({
       phone: cleaned,
-      name: newName.trim(),
+      name: trimmedName,
       role: newRole,
       active: true,
       permissions:
@@ -59,6 +82,9 @@ export const SettingsPage: React.FC = () => {
             ]
           : ['inventory:write', 'billing:write', 'whatsapp:write', 'agents:write'],
     });
+    if (alreadyExists) {
+      pushToast({ title: `Updated +${cleaned}`, tone: 'info' });
+    }
     setNewPhone('');
     setNewName('');
   };
@@ -75,6 +101,7 @@ export const SettingsPage: React.FC = () => {
           <div className="mt-1 flex flex-wrap items-center gap-2">
             <span className="font-mono text-lg font-bold text-slate-900">{medicalId}</span>
             <button
+              type="button"
               onClick={() => handleCopy(medicalId, 'medId')}
               className="rounded-lg bg-white px-2 py-1 text-[11px] font-semibold text-teal-700 ring-1 ring-teal-200 hover:bg-teal-100"
             >
@@ -91,6 +118,7 @@ export const SettingsPage: React.FC = () => {
           </p>
         </div>
         <button
+          type="button"
           onClick={resetDemoData}
           className="flex items-center gap-1.5 rounded-xl border border-teal-300 bg-white px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100"
         >
@@ -177,6 +205,7 @@ export const SettingsPage: React.FC = () => {
                 ).map(([type, title, desc]) => (
                   <button
                     key={type}
+                    type="button"
                     onClick={() => {
                       updateTenant((prev) => ({
                         ...prev,
@@ -211,7 +240,7 @@ export const SettingsPage: React.FC = () => {
                     ...prev,
                     agentSettings: {
                       ...prev.agentSettings,
-                      autoReminderDaysBefore: Math.max(1, Number(e.target.value)),
+                      autoReminderDaysBefore: Math.max(1, Math.min(10, Number(e.target.value) || 2)),
                     },
                   }))
                 }
@@ -276,8 +305,10 @@ export const SettingsPage: React.FC = () => {
                   className="flex-1 rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs outline-none focus:border-teal-500"
                 />
                 <button
+                  type="button"
                   onClick={() => handleCopy(tenant.whatsappConfig.webhookVerifyToken, 'tok')}
                   className="rounded-xl border border-slate-200 px-3 text-slate-600 hover:bg-slate-50"
+                  aria-label="Copy webhook verify token"
                 >
                   {copiedKey === 'tok' ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
                 </button>
@@ -289,7 +320,8 @@ export const SettingsPage: React.FC = () => {
                 System User Access Token (Server-side only)
               </label>
               <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-500">
-                {tenant.whatsappConfig.accessTokenMasked} — stored via <span className="font-semibold">WHATSAPP_ACCESS_TOKEN</span> env secret
+                {tenant.whatsappConfig.accessTokenMasked || 'Configured on server'} — stored via{' '}
+                <span className="font-semibold">WHATSAPP_ACCESS_TOKEN</span> env secret
               </div>
             </div>
             <div className="rounded-xl bg-slate-900 p-3 font-mono text-[11px] text-teal-300">
@@ -346,9 +378,11 @@ export const SettingsPage: React.FC = () => {
               </div>
               {entry.role !== 'OWNER' && (
                 <button
+                  type="button"
                   onClick={() => removeAllowedNumber(entry.phone)}
                   className="rounded-lg p-2 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                   title="Revoke access"
+                  aria-label={`Revoke access for ${entry.name}`}
                 >
                   <Trash2 className="h-4 w-4" />
                 </button>
