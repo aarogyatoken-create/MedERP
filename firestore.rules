@@ -11,26 +11,39 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function memberPath(medicalId) {
+      return /databases/$(database)/documents/medicals/$(medicalId)/members/$(request.auth.uid);
+    }
+
+    function isMember(medicalId) {
+      return isAuthenticated() && exists(memberPath(medicalId));
+    }
+
+    function memberData(medicalId) {
+      return get(memberPath(medicalId)).data;
+    }
+
     // Primary tenant guard: checks Firebase Auth custom claim `medicalId`
     // (or membership doc for secondary staff accounts)
     function belongsToMedical(medicalId) {
       return isAuthenticated() && (
         request.auth.token.medicalId == medicalId ||
-        exists(/databases/$(database)/documents/medicals/$(medicalId)/members/$(request.auth.uid))
+        isMember(medicalId)
       );
     }
 
     function isOwner(medicalId) {
       return belongsToMedical(medicalId) && (
         request.auth.token.role == 'OWNER' ||
-        get(/databases/$(database)/documents/medicals/$(medicalId)/members/$(request.auth.uid)).data.get('role', '') == 'OWNER'
+        (isMember(medicalId) && memberData(medicalId).get('role', '') == 'OWNER')
       );
     }
 
     function hasPermission(medicalId, perm) {
       return isOwner(medicalId) || (
-        belongsToMedical(medicalId) &&
-        perm in get(/databases/$(database)/documents/medicals/$(medicalId)/members/$(request.auth.uid)).data.get('permissions', [])
+        isMember(medicalId) &&
+        memberData(medicalId).get('active', true) == true &&
+        perm in memberData(medicalId).get('permissions', [])
       );
     }
 
@@ -41,7 +54,9 @@ service cloud.firestore {
       allow update: if isOwner(medicalId)
         // Prevent client-side overwrite or wipe of encrypted WhatsApp access token
         && request.resource.data.get('whatsappConfig', {}).get('accessTokenEncrypted', '')
-           == resource.data.get('whatsappConfig', {}).get('accessTokenEncrypted', '');
+           == resource.data.get('whatsappConfig', {}).get('accessTokenEncrypted', '')
+        && request.resource.data.get('whatsappConfig', {}).get('webhookVerifyToken', '')
+           == resource.data.get('whatsappConfig', {}).get('webhookVerifyToken', '');
       allow delete: if false;
 
       // Staff membership docs (managed by OWNER or Admin SDK)
@@ -101,7 +116,9 @@ service cloud.firestore {
           && request.resource.data.status == 'PENDING';
         allow update: if hasPermission(medicalId, 'agents:approve')
           && resource.data.status == 'PENDING'
-          && request.resource.data.status in ['CONFIRMED', 'REJECTED'];
+          && request.resource.data.status in ['CONFIRMED', 'REJECTED']
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['status', 'resolvedAt', 'resolvedBy']);
         allow delete: if false;
       }
 
@@ -109,7 +126,7 @@ service cloud.firestore {
       match /ai_agents/{agentId} {
         allow read: if belongsToMedical(medicalId);
         allow create, update: if isOwner(medicalId);
-        allow delete: if isOwner(medicalId) && resource.data.isDynamic == true;
+        allow delete: if isOwner(medicalId) && resource.data.get('isDynamic', false) == true;
 
         match /logs/{logId} {
           allow read: if belongsToMedical(medicalId);
