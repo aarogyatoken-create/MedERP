@@ -8,16 +8,21 @@ import {
   X,
 } from 'lucide-react';
 import { useERP } from '../context/ERPContext';
-import { daysUntilDate, getExpiryAlerts } from '../services/agentOrchestrator';
+import { daysUntilDate, getExpiryAlerts, REF_TODAY } from '../services/agentOrchestrator';
 import type { MedicineItem } from '../types/erp';
 
 type StockFilter = 'ALL' | 'LOW_STOCK' | 'EXP_30' | 'EXP_60' | 'EXP_90' | 'CHRONIC';
 
 export const InventoryPage: React.FC = () => {
-  const { dataset, adjustStock, upsertMedicine } = useERP();
+  const { dataset, adjustStock, upsertMedicine, pushToast } = useERP();
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<StockFilter>('ALL');
   const [showAdd, setShowAdd] = useState(false);
+
+  const suppliers = useMemo(
+    () => dataset.ledgers.filter((l) => l.type === 'SUPPLIER'),
+    [dataset.ledgers]
+  );
 
   const [form, setForm] = useState({
     name: '',
@@ -31,11 +36,12 @@ export const InventoryPage: React.FC = () => {
     gstPercent: 12 as 0 | 5 | 12 | 18,
     stockQty: 50,
     reorderLevel: 20,
+    supplierId: suppliers[0]?.id || 'led-apollo',
     isChronic: false,
     defaultCourseDays: 30,
   });
 
-  const alerts = useMemo(() => getExpiryAlerts(dataset.inventory), [dataset.inventory]);
+  const alerts = useMemo(() => getExpiryAlerts(dataset.inventory, REF_TODAY), [dataset.inventory]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -48,7 +54,7 @@ export const InventoryPage: React.FC = () => {
         m.hsnCode.toLowerCase().includes(q);
       if (!matchesQ) return false;
 
-      const d = daysUntilDate(m.expiryDate);
+      const d = daysUntilDate(m.expiryDate, REF_TODAY);
       if (filter === 'LOW_STOCK') return m.stockQty <= m.reorderLevel;
       if (filter === 'EXP_30') return d <= 30;
       if (filter === 'EXP_60') return d > 30 && d <= 60;
@@ -69,42 +75,56 @@ export const InventoryPage: React.FC = () => {
 
   const handleSaveNew = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.name.trim() || !form.batchNo.trim()) return;
+    const cleanName = form.name.trim();
+    const cleanBatch = form.batchNo.trim().toUpperCase();
+    if (!cleanName || !cleanBatch) return;
+
+    if (Number(form.sellingRate) <= 0 || Number(form.mrp) <= 0) {
+      pushToast({
+        title: 'Invalid pricing',
+        description: 'MRP and Selling Rate must be greater than 0',
+        tone: 'error',
+      });
+      return;
+    }
+
     const item: MedicineItem = {
       id: `med-${Date.now()}`,
-      name: form.name.trim(),
+      name: cleanName,
       salt: form.salt.trim() || 'Standard Formulation',
-      batchNo: form.batchNo.trim().toUpperCase(),
+      batchNo: cleanBatch,
       expiryDate: form.expiryDate,
-      hsnCode: form.hsnCode.trim(),
-      mrp: Number(form.mrp),
-      purchaseRate: Number(form.purchaseRate),
-      sellingRate: Number(form.sellingRate),
+      hsnCode: form.hsnCode.trim() || '30049099',
+      mrp: Math.max(0, Number(form.mrp) || 0),
+      purchaseRate: Math.max(0, Number(form.purchaseRate) || 0),
+      sellingRate: Math.max(0, Number(form.sellingRate) || 0),
       gstPercent: form.gstPercent,
-      stockQty: Number(form.stockQty),
-      reorderLevel: Number(form.reorderLevel),
-      supplierId: 'led-apollo',
+      stockQty: Math.max(0, Number(form.stockQty) || 0),
+      reorderLevel: Math.max(0, Number(form.reorderLevel) || 0),
+      supplierId: form.supplierId || suppliers[0]?.id || 'led-apollo',
       isChronic: form.isChronic,
-      defaultCourseDays: form.isChronic ? Number(form.defaultCourseDays) : undefined,
+      defaultCourseDays: form.isChronic ? Math.max(1, Number(form.defaultCourseDays) || 30) : undefined,
     };
     upsertMedicine(item);
     setShowAdd(false);
-    setForm({ ...form, name: '', salt: '', batchNo: '' });
+    setForm((prev) => ({ ...prev, name: '', salt: '', batchNo: '' }));
   };
 
   return (
     <div className="space-y-5">
       {/* Alert Banner */}
-      {(alerts.expiring30.length > 0 || alerts.lowStock.length > 0) && (
+      {(alerts.expiring30.length > 0 || alerts.expired.length > 0 || alerts.lowStock.length > 0) && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-900">
           <div className="flex items-center gap-2 font-medium">
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
             <span>
-              <strong>StockAgent Alert:</strong> {alerts.expiring30.length} batch(es) expiring within 30 days and{' '}
+              <strong>StockAgent Alert:</strong> {alerts.expiring30.length + alerts.expired.length} batch(es)
+              expired or expiring within 30 days ({alerts.expired.length} expired) and{' '}
               {alerts.lowStock.length} medicine(s) below reorder threshold.
             </span>
           </div>
           <button
+            type="button"
             onClick={() => setFilter('EXP_30')}
             className="font-semibold text-amber-800 underline hover:text-amber-950"
           >
@@ -115,7 +135,7 @@ export const InventoryPage: React.FC = () => {
 
       {/* Toolbar */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="relative flex-1 max-w-md">
+        <div className="relative max-w-md flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
           <input
             type="text"
@@ -126,6 +146,7 @@ export const InventoryPage: React.FC = () => {
           />
         </div>
         <button
+          type="button"
           onClick={() => setShowAdd(true)}
           className="flex items-center justify-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-teal-700"
         >
@@ -139,6 +160,7 @@ export const InventoryPage: React.FC = () => {
         {tabs.map((t) => (
           <button
             key={t.id}
+            type="button"
             onClick={() => setFilter(t.id)}
             className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
               filter === t.id
@@ -171,8 +193,9 @@ export const InventoryPage: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filtered.map((med) => {
-                const daysLeft = daysUntilDate(med.expiryDate);
+                const daysLeft = daysUntilDate(med.expiryDate, REF_TODAY);
                 const isLow = med.stockQty <= med.reorderLevel;
+                const isExpired = daysLeft < 0;
                 const expSoon = daysLeft <= 30;
                 return (
                   <tr key={med.id} className="hover:bg-slate-50/70">
@@ -181,7 +204,7 @@ export const InventoryPage: React.FC = () => {
                         <span className="font-semibold text-slate-900">{med.name}</span>
                         {med.isChronic && (
                           <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 ring-1 ring-sky-200/60">
-                            Chronic
+                            Chronic{med.defaultCourseDays ? ` · ${med.defaultCourseDays}d` : ''}
                           </span>
                         )}
                       </div>
@@ -196,7 +219,7 @@ export const InventoryPage: React.FC = () => {
                         {med.expiryDate}
                       </div>
                       <div className={`text-[11px] ${expSoon ? 'text-rose-500' : 'text-slate-400'}`}>
-                        {daysLeft < 0 ? 'Expired' : `${daysLeft}d left`}
+                        {isExpired ? 'Expired' : `${daysLeft}d left`}
                       </div>
                     </td>
                     <td className="px-4 py-3 text-right text-xs tabular-nums">
@@ -209,9 +232,11 @@ export const InventoryPage: React.FC = () => {
                     <td className="px-4 py-3">
                       <div className="flex items-center justify-center gap-1.5">
                         <button
+                          type="button"
                           onClick={() => adjustStock(med.id, -1, 'Manual decrement')}
                           className="rounded-md border border-slate-200 p-1 text-slate-500 hover:bg-slate-100"
                           title="Decrease stock"
+                          aria-label={`Decrease stock for ${med.name}`}
                         >
                           <Minus className="h-3 w-3" />
                         </button>
@@ -223,16 +248,22 @@ export const InventoryPage: React.FC = () => {
                           {med.stockQty}
                         </span>
                         <button
+                          type="button"
                           onClick={() => adjustStock(med.id, 10, 'Manual restock +10')}
                           className="rounded-md border border-slate-200 p-1 text-slate-500 hover:bg-teal-50 hover:text-teal-700"
                           title="Add 10 units"
+                          aria-label={`Add 10 units for ${med.name}`}
                         >
                           <Plus className="h-3 w-3" />
                         </button>
                       </div>
                     </td>
                     <td className="px-4 py-3 text-right">
-                      {expSoon ? (
+                      {isExpired ? (
+                        <span className="inline-flex rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
+                          Expired
+                        </span>
+                      ) : expSoon ? (
                         <span className="inline-flex rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
                           Expiring Soon
                         </span>
@@ -268,8 +299,10 @@ export const InventoryPage: React.FC = () => {
             <div className="flex items-center justify-between">
               <h2 className="text-base font-bold text-slate-900">Add Medicine Batch</h2>
               <button
+                type="button"
                 onClick={() => setShowAdd(false)}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+                aria-label="Close modal"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -314,12 +347,46 @@ export const InventoryPage: React.FC = () => {
                 />
               </div>
               <div>
+                <label className="mb-1 block font-semibold text-slate-600">Supplier</label>
+                <select
+                  value={form.supplierId}
+                  onChange={(e) => setForm({ ...form, supplierId: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
+                >
+                  {suppliers.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.partyName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold text-slate-600">HSN Code</label>
+                <input
+                  value={form.hsnCode}
+                  onChange={(e) => setForm({ ...form, hsnCode: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm outline-none focus:border-teal-500"
+                />
+              </div>
+              <div>
                 <label className="mb-1 block font-semibold text-slate-600">MRP (₹)</label>
                 <input
                   type="number"
                   step="0.01"
+                  min={0}
                   value={form.mrp}
                   onChange={(e) => setForm({ ...form, mrp: Number(e.target.value) })}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-500"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold text-slate-600">Purchase Rate (₹)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min={0}
+                  value={form.purchaseRate}
+                  onChange={(e) => setForm({ ...form, purchaseRate: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-500"
                 />
               </div>
@@ -328,6 +395,7 @@ export const InventoryPage: React.FC = () => {
                 <input
                   type="number"
                   step="0.01"
+                  min={0}
                   value={form.sellingRate}
                   onChange={(e) => setForm({ ...form, sellingRate: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-500"
@@ -337,8 +405,19 @@ export const InventoryPage: React.FC = () => {
                 <label className="mb-1 block font-semibold text-slate-600">Opening Qty</label>
                 <input
                   type="number"
+                  min={0}
                   value={form.stockQty}
                   onChange={(e) => setForm({ ...form, stockQty: Number(e.target.value) })}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-500"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold text-slate-600">Reorder Level</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={form.reorderLevel}
+                  onChange={(e) => setForm({ ...form, reorderLevel: Number(e.target.value) })}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-500"
                 />
               </div>
@@ -346,8 +425,10 @@ export const InventoryPage: React.FC = () => {
                 <label className="mb-1 block font-semibold text-slate-600">GST %</label>
                 <select
                   value={form.gstPercent}
-                  onChange={(e) => setForm({ ...form, gstPercent: Number(e.target.value) as 0 | 5 | 12 | 18 })}
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-500"
+                  onChange={(e) =>
+                    setForm({ ...form, gstPercent: Number(e.target.value) as 0 | 5 | 12 | 18 })
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-teal-500"
                 >
                   <option value={0}>0%</option>
                   <option value={5}>5%</option>
@@ -355,17 +436,33 @@ export const InventoryPage: React.FC = () => {
                   <option value={18}>18%</option>
                 </select>
               </div>
-              <div className="col-span-2 flex items-center gap-2 pt-1">
-                <input
-                  id="chk-chronic"
-                  type="checkbox"
-                  checked={form.isChronic}
-                  onChange={(e) => setForm({ ...form, isChronic: e.target.checked })}
-                  className="h-4 w-4 rounded accent-teal-600"
-                />
-                <label htmlFor="chk-chronic" className="text-xs font-medium text-slate-700">
+              <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 pt-1">
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+                  <input
+                    id="chk-chronic"
+                    type="checkbox"
+                    checked={form.isChronic}
+                    onChange={(e) => setForm({ ...form, isChronic: e.target.checked })}
+                    className="h-4 w-4 rounded accent-teal-600"
+                  />
                   Chronic medicine (auto-schedule patient refill reminders)
                 </label>
+                {form.isChronic && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-slate-500">Course:</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={form.defaultCourseDays}
+                      onChange={(e) =>
+                        setForm({ ...form, defaultCourseDays: Math.max(1, Number(e.target.value) || 30) })
+                      }
+                      className="w-16 rounded-lg border border-slate-200 px-2 py-1 text-center text-xs"
+                    />
+                    <span className="text-[11px] text-slate-500">days</span>
+                  </div>
+                )}
               </div>
               <div className="col-span-2 mt-2 flex justify-end gap-2">
                 <button
