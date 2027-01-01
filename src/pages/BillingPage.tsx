@@ -17,53 +17,17 @@ import {
 import type { BillLineItem, BillRecord, PrinterType } from '../types/erp';
 
 export const BillingPage: React.FC = () => {
-  const { dataset, createSaleBill, downloadBillPdf, triggerPrintBill } = useERP();
+  const { dataset, createSaleBill, downloadBillPdf, triggerPrintBill, pushToast } = useERP();
   const [format, setFormat] = useState<PrinterType>(dataset.tenant.profile.printerType);
-  const [patientName, setPatientName] = useState('Rajesh Patel');
-  const [patientPhone, setPatientPhone] = useState('919819223344');
-  const [doctorName, setDoctorName] = useState('Dr. A. Kulkarni');
+  const [patientName, setPatientName] = useState('');
+  const [patientPhone, setPatientPhone] = useState('');
+  const [doctorName, setDoctorName] = useState('');
   const [paymentMode, setPaymentMode] = useState<BillRecord['paymentMode']>('UPI');
   const [sendToWa, setSendToWa] = useState(true);
   const [selectedMedId, setSelectedMedId] = useState(dataset.inventory[0]?.id || '');
   const [addQty, setAddQty] = useState(1);
-  const [lines, setLines] = useState<BillLineItem[]>(() => {
-    const dolo = dataset.inventory.find((m) => m.id === 'med-dolo-650');
-    const amlo = dataset.inventory.find((m) => m.id === 'med-amlo-5');
-    const init: BillLineItem[] = [];
-    if (dolo) {
-      init.push({
-        medicineId: dolo.id,
-        name: dolo.name,
-        batchNo: dolo.batchNo,
-        expiry: dolo.expiryDate,
-        hsnCode: dolo.hsnCode,
-        qty: 2,
-        mrp: dolo.mrp,
-        rate: dolo.sellingRate,
-        gstPercent: dolo.gstPercent,
-        amount: Number((dolo.sellingRate * 2).toFixed(2)),
-        gstAmount: Number(((dolo.sellingRate * 2 * dolo.gstPercent) / 100).toFixed(2)),
-      });
-    }
-    if (amlo) {
-      init.push({
-        medicineId: amlo.id,
-        name: amlo.name,
-        batchNo: amlo.batchNo,
-        expiry: amlo.expiryDate,
-        hsnCode: amlo.hsnCode,
-        qty: 1,
-        mrp: amlo.mrp,
-        rate: amlo.sellingRate,
-        gstPercent: amlo.gstPercent,
-        amount: amlo.sellingRate,
-        gstAmount: Number(((amlo.sellingRate * amlo.gstPercent) / 100).toFixed(2)),
-        isChronic: true,
-        courseDays: 15,
-      });
-    }
-    return init;
-  });
+  const [submitting, setSubmitting] = useState(false);
+  const [lines, setLines] = useState<BillLineItem[]>([]);
 
   const [previewBill, setPreviewBill] = useState<BillRecord | null>(null);
 
@@ -78,13 +42,18 @@ export const BillingPage: React.FC = () => {
     [lines, dataset.tenant.agentSettings.autoReminderDaysBefore]
   );
 
+  const saleSeq = useMemo(
+    () => dataset.bills.filter((b) => b.type === 'SALE').length + 101,
+    [dataset.bills]
+  );
+
   const activePreview: BillRecord = previewBill || {
     id: 'draft-preview',
-    billNo: `INV-2027-${String(dataset.bills.filter((b) => b.type === 'SALE').length + 101).padStart(4, '0')}`,
+    billNo: `INV-2027-${String(saleSeq).padStart(4, '0')} (Draft)`,
     type: 'SALE',
-    patientName: patientName || 'Walk-in Patient',
-    patientPhone: patientPhone || '919800000000',
-    doctorName: doctorName || undefined,
+    patientName: patientName.trim() || 'Walk-in Patient',
+    patientPhone: patientPhone.replace(/\D/g, '') || '—',
+    doctorName: doctorName.trim() || undefined,
     items: lines,
     subtotal: totals.subtotal,
     gstTotal: totals.gstTotal,
@@ -96,9 +65,78 @@ export const BillingPage: React.FC = () => {
     createdAt: new Date().toISOString(),
   };
 
+  const handlePrefillSamplePatient = () => {
+    setPreviewBill(null);
+    setPatientName('Rajesh Patel');
+    setPatientPhone('919819223344');
+    setDoctorName('Dr. A. Kulkarni');
+    setPaymentMode('UPI');
+
+    const dolo = dataset.inventory.find((m) => m.id === 'med-dolo-650');
+    const amlo = dataset.inventory.find((m) => m.id === 'med-amlo-5');
+    const nextLines: BillLineItem[] = [];
+
+    if (dolo && dolo.stockQty >= 2) {
+      const amount = Number((dolo.sellingRate * 2).toFixed(2));
+      nextLines.push({
+        medicineId: dolo.id,
+        name: dolo.name,
+        batchNo: dolo.batchNo,
+        expiry: dolo.expiryDate,
+        hsnCode: dolo.hsnCode,
+        qty: 2,
+        mrp: dolo.mrp,
+        rate: dolo.sellingRate,
+        gstPercent: dolo.gstPercent,
+        amount,
+        gstAmount: Number(((amount * dolo.gstPercent) / 100).toFixed(2)),
+      });
+    }
+    if (amlo && amlo.stockQty >= 1) {
+      nextLines.push({
+        medicineId: amlo.id,
+        name: amlo.name,
+        batchNo: amlo.batchNo,
+        expiry: amlo.expiryDate,
+        hsnCode: amlo.hsnCode,
+        qty: 1,
+        mrp: amlo.mrp,
+        rate: amlo.sellingRate,
+        gstPercent: amlo.gstPercent,
+        amount: amlo.sellingRate,
+        gstAmount: Number(((amlo.sellingRate * amlo.gstPercent) / 100).toFixed(2)),
+        isChronic: true,
+        courseDays: amlo.defaultCourseDays || 15,
+      });
+    }
+    setLines(nextLines);
+  };
+
   const handleAddLine = () => {
     const med = dataset.inventory.find((m) => m.id === selectedMedId);
     if (!med || addQty <= 0) return;
+
+    const existingQty = lines.find((l) => l.medicineId === med.id)?.qty || 0;
+    const requestedTotal = existingQty + addQty;
+
+    if (med.stockQty <= 0) {
+      pushToast({
+        title: `${med.name} is out of stock`,
+        description: `Batch ${med.batchNo} has 0 qty`,
+        tone: 'error',
+      });
+      return;
+    }
+
+    if (requestedTotal > med.stockQty) {
+      pushToast({
+        title: `Insufficient stock for ${med.name}`,
+        description: `Available: ${med.stockQty}, requested: ${requestedTotal}`,
+        tone: 'warning',
+      });
+      return;
+    }
+
     setPreviewBill(null);
     setLines((prev) => {
       const existing = prev.find((l) => l.medicineId === med.id);
@@ -140,17 +178,40 @@ export const BillingPage: React.FC = () => {
   };
 
   const handleGenerateBill = () => {
-    if (lines.length === 0) return;
-    const created = createSaleBill({
-      patientName,
-      patientPhone,
-      doctorName,
-      paymentMode,
-      items: lines,
-      createdByAgent: 'BillingAgent',
-      sendToWhatsApp: sendToWa,
+    if (lines.length === 0 || submitting) return;
+
+    const overStockItem = lines.find((line) => {
+      const med = dataset.inventory.find((m) => m.id === line.medicineId);
+      return !med || line.qty > med.stockQty;
     });
-    setPreviewBill(created);
+    if (overStockItem) {
+      pushToast({
+        title: `Stock check failed for ${overStockItem.name}`,
+        description: 'Adjust quantities to match available inventory before billing',
+        tone: 'error',
+      });
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const created = createSaleBill({
+        patientName,
+        patientPhone,
+        doctorName,
+        paymentMode,
+        items: lines,
+        createdByAgent: 'BillingAgent',
+        sendToWhatsApp: sendToWa,
+      });
+      setPreviewBill(created);
+      setLines([]);
+      setPatientName('');
+      setPatientPhone('');
+      setDoctorName('');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleBrowserPrint = () => {
@@ -167,23 +228,34 @@ export const BillingPage: React.FC = () => {
               <h2 className="text-sm font-bold text-slate-900">Create GST Invoice</h2>
               <p className="text-xs text-slate-500">Live batch lookup, GST breakup & chronic course detection</p>
             </div>
-            <div className="flex rounded-lg border border-slate-200 p-0.5 text-xs font-semibold">
+            <div className="flex items-center gap-2">
               <button
-                onClick={() => setFormat('A4')}
-                className={`rounded-md px-2.5 py-1 transition ${
-                  format === 'A4' ? 'bg-teal-600 text-white' : 'text-slate-600 hover:bg-slate-50'
-                }`}
+                type="button"
+                onClick={handlePrefillSamplePatient}
+                className="rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
               >
-                A4 GST
+                Sample Patient
               </button>
-              <button
-                onClick={() => setFormat('80mm_thermal')}
-                className={`rounded-md px-2.5 py-1 transition ${
-                  format === '80mm_thermal' ? 'bg-teal-600 text-white' : 'text-slate-600 hover:bg-slate-50'
-                }`}
-              >
-                80mm Thermal
-              </button>
+              <div className="flex rounded-lg border border-slate-200 p-0.5 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setFormat('A4')}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    format === 'A4' ? 'bg-teal-600 text-white' : 'text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  A4 GST
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFormat('80mm_thermal')}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    format === '80mm_thermal' ? 'bg-teal-600 text-white' : 'text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  80mm Thermal
+                </button>
+              </div>
             </div>
           </div>
 
@@ -192,6 +264,7 @@ export const BillingPage: React.FC = () => {
               <label className="mb-1 block text-xs font-semibold text-slate-600">Patient Name</label>
               <input
                 value={patientName}
+                placeholder="Walk-in Patient"
                 onChange={(e) => {
                   setPreviewBill(null);
                   setPatientName(e.target.value);
@@ -203,6 +276,7 @@ export const BillingPage: React.FC = () => {
               <label className="mb-1 block text-xs font-semibold text-slate-600">WhatsApp Phone</label>
               <input
                 value={patientPhone}
+                placeholder="9198XXXXXXXX"
                 onChange={(e) => setPatientPhone(e.target.value)}
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-sm outline-none focus:border-teal-500"
               />
@@ -211,6 +285,7 @@ export const BillingPage: React.FC = () => {
               <label className="mb-1 block text-xs font-semibold text-slate-600">Doctor Name</label>
               <input
                 value={doctorName}
+                placeholder="Optional"
                 onChange={(e) => setDoctorName(e.target.value)}
                 className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:border-teal-500"
               />
@@ -242,7 +317,7 @@ export const BillingPage: React.FC = () => {
                 className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs outline-none"
               >
                 {dataset.inventory.map((m) => (
-                  <option key={m.id} value={m.id}>
+                  <option key={m.id} value={m.id} disabled={m.stockQty <= 0}>
                     {m.name} — ₹{m.sellingRate} (Stock: {m.stockQty}, B: {m.batchNo})
                   </option>
                 ))}
@@ -259,6 +334,7 @@ export const BillingPage: React.FC = () => {
               />
             </div>
             <button
+              type="button"
               onClick={handleAddLine}
               className="flex items-center gap-1 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
             >
@@ -269,55 +345,63 @@ export const BillingPage: React.FC = () => {
 
           {/* Line Items */}
           <div className="space-y-2">
-            {lines.map((item) => (
-              <div
-                key={item.medicineId}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/90 px-3 py-2.5 text-xs"
-              >
-                <div className="min-w-[160px] flex-1">
-                  <div className="font-semibold text-slate-900">{item.name}</div>
-                  <div className="font-mono text-[10px] text-slate-500">
-                    B:{item.batchNo} • Exp:{item.expiry.slice(0, 7)} • HSN:{item.hsnCode} • GST:{item.gstPercent}%
-                  </div>
-                </div>
-                {item.isChronic && (
-                  <div className="flex items-center gap-1 rounded-lg bg-sky-50 px-2 py-1 text-[10px] font-semibold text-sky-800">
-                    <CalendarClock className="h-3 w-3" />
-                    <input
-                      type="number"
-                      min={3}
-                      max={180}
-                      value={item.courseDays || 15}
-                      onChange={(e) =>
-                        setLines((prev) =>
-                          prev.map((l) =>
-                            l.medicineId === item.medicineId
-                              ? { ...l, courseDays: Number(e.target.value) }
-                              : l
-                          )
-                        )
-                      }
-                      className="w-10 rounded border border-sky-200 bg-white px-1 text-center"
-                    />
-                    d course
-                  </div>
-                )}
-                <div className="text-right font-mono tabular-nums">
-                  <div className="font-bold text-slate-900">
-                    ₹{(item.amount + item.gstAmount).toFixed(2)}
-                  </div>
-                  <div className="text-[10px] text-slate-400">
-                    {item.qty} × ₹{item.rate.toFixed(2)}
-                  </div>
-                </div>
-                <button
-                  onClick={() => setLines((prev) => prev.filter((l) => l.medicineId !== item.medicineId))}
-                  className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+            {lines.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 py-6 text-center text-xs text-slate-500">
+                No medicines added yet. Select a batch above or click <strong>Sample Patient</strong>.
               </div>
-            ))}
+            ) : (
+              lines.map((item) => (
+                <div
+                  key={item.medicineId}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/90 px-3 py-2.5 text-xs"
+                >
+                  <div className="min-w-[160px] flex-1">
+                    <div className="font-semibold text-slate-900">{item.name}</div>
+                    <div className="font-mono text-[10px] text-slate-500">
+                      B:{item.batchNo} • Exp:{item.expiry.slice(0, 7)} • HSN:{item.hsnCode} • GST:{item.gstPercent}%
+                    </div>
+                  </div>
+                  {item.isChronic && (
+                    <div className="flex items-center gap-1 rounded-lg bg-sky-50 px-2 py-1 text-[10px] font-semibold text-sky-800">
+                      <CalendarClock className="h-3 w-3" />
+                      <input
+                        type="number"
+                        min={3}
+                        max={180}
+                        value={item.courseDays || 15}
+                        onChange={(e) =>
+                          setLines((prev) =>
+                            prev.map((l) =>
+                              l.medicineId === item.medicineId
+                                ? { ...l, courseDays: Math.max(3, Number(e.target.value) || 15) }
+                                : l
+                            )
+                          )
+                        }
+                        className="w-10 rounded border border-sky-200 bg-white px-1 text-center"
+                      />
+                      d course
+                    </div>
+                  )}
+                  <div className="text-right font-mono tabular-nums">
+                    <div className="font-bold text-slate-900">
+                      ₹{(item.amount + item.gstAmount).toFixed(2)}
+                    </div>
+                    <div className="text-[10px] text-slate-400">
+                      {item.qty} × ₹{item.rate.toFixed(2)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setLines((prev) => prev.filter((l) => l.medicineId !== item.medicineId))}
+                    className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                    aria-label={`Remove ${item.name}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))
+            )}
           </div>
 
           {refillPreview.refillReminderDate && (
@@ -351,14 +435,16 @@ export const BillingPage: React.FC = () => {
 
           <div className="flex flex-wrap gap-2">
             <button
+              type="button"
               onClick={handleGenerateBill}
-              disabled={lines.length === 0}
+              disabled={lines.length === 0 || submitting}
               className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-teal-700 disabled:opacity-50"
             >
               <CheckCircle2 className="h-4 w-4" />
-              Save GST Bill & Deduct Stock
+              {submitting ? 'Saving Bill...' : 'Save GST Bill & Deduct Stock'}
             </button>
             <button
+              type="button"
               onClick={handleBrowserPrint}
               className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
             >
@@ -377,6 +463,7 @@ export const BillingPage: React.FC = () => {
             {previewBill && (
               <div className="flex gap-2">
                 <button
+                  type="button"
                   onClick={() => downloadBillPdf(previewBill.id, format)}
                   className="flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-xs font-semibold text-teal-700 ring-1 ring-teal-200 hover:bg-teal-50"
                 >
@@ -394,9 +481,21 @@ export const BillingPage: React.FC = () => {
             }`}
           >
             {/* Header */}
-            <div className={format === '80mm_thermal' ? 'border-b border-dashed border-slate-300 pb-3 text-center' : 'flex items-start justify-between border-b border-slate-200 pb-4'}>
+            <div
+              className={
+                format === '80mm_thermal'
+                  ? 'border-b border-dashed border-slate-300 pb-3 text-center'
+                  : 'flex items-start justify-between border-b border-slate-200 pb-4'
+              }
+            >
               <div>
-                <div className={format === '80mm_thermal' ? 'text-sm font-bold text-slate-900' : 'text-lg font-bold text-slate-900'}>
+                <div
+                  className={
+                    format === '80mm_thermal'
+                      ? 'text-sm font-bold text-slate-900'
+                      : 'text-lg font-bold text-slate-900'
+                  }
+                >
                   {dataset.tenant.profile.storeName}
                 </div>
                 <div className="mt-0.5 text-[11px] text-slate-500">{dataset.tenant.profile.address}</div>
@@ -423,7 +522,8 @@ export const BillingPage: React.FC = () => {
             <div className="mt-3 flex flex-wrap justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 text-[11px]">
               <div>
                 <span className="text-slate-400">Patient:</span>{' '}
-                <strong className="text-slate-900">{activePreview.patientName}</strong> (+{activePreview.patientPhone})
+                <strong className="text-slate-900">{activePreview.patientName}</strong>
+                {activePreview.patientPhone !== '—' && ` (+${activePreview.patientPhone})`}
               </div>
               <div>
                 <span className="text-slate-400">Mode:</span>{' '}
@@ -550,6 +650,7 @@ export const BillingPage: React.FC = () => {
                   <td className="px-4 py-3 text-right">
                     <div className="inline-flex gap-1.5">
                       <button
+                        type="button"
                         onClick={() => downloadBillPdf(bill.id, format)}
                         className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
                         title="Download PDF"
@@ -557,6 +658,7 @@ export const BillingPage: React.FC = () => {
                         <Download className="h-3.5 w-3.5" />
                       </button>
                       <button
+                        type="button"
                         onClick={() => triggerPrintBill(bill.id, format)}
                         className="flex items-center gap-1 rounded-lg bg-teal-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-teal-700"
                         title="One-Click Print"
