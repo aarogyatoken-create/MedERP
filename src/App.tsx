@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Layout } from './components/Layout';
 import { ERPProvider } from './context/ERPContext';
 import { AgentsHubPage } from './pages/AgentsHubPage';
@@ -20,12 +20,62 @@ const VALID_ROUTES: AppRoute[] = [
   'settings',
 ];
 
+function isValidRoute(value: string): value is AppRoute {
+  return (VALID_ROUTES as string[]).includes(value);
+}
+
 function resolveInitialRoute(): AppRoute {
-  const pathSeg = window.location.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
-  if (VALID_ROUTES.includes(pathSeg as AppRoute)) return pathSeg as AppRoute;
-  const hashSeg = window.location.hash.replace(/^#\/?/, '').toLowerCase();
-  if (VALID_ROUTES.includes(hashSeg as AppRoute)) return hashSeg as AppRoute;
+  const firstPathSeg = window.location.pathname
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')[0]
+    ?.toLowerCase();
+  if (firstPathSeg && isValidRoute(firstPathSeg)) return firstPathSeg;
+
+  const hashSeg = window.location.hash
+    .replace(/^#\/?/, '')
+    .split('/')[0]
+    ?.toLowerCase();
+  if (hashSeg && isValidRoute(hashSeg)) return hashSeg;
+
   return 'dashboard';
+}
+
+interface ErrorBoundaryState {
+  hasError: boolean;
+}
+
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  ErrorBoundaryState
+> {
+  state: ErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): ErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-center shadow-sm">
+            <h1 className="text-base font-bold text-slate-900">Something went wrong</h1>
+            <p className="mt-1 text-xs text-slate-500">
+              A rendering error occurred in MedERP. Reload to restore the workspace.
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="mt-4 rounded-xl bg-teal-600 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-700"
+            >
+              Reload App
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 function AppShell() {
@@ -34,8 +84,9 @@ function AppShell() {
   const handleNavigate = (next: AppRoute) => {
     setRoute(next);
     const targetPath = next === 'dashboard' ? '/' : `/${next}`;
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState({}, '', targetPath);
+    const nextUrl = `${targetPath}${window.location.search}`;
+    if (`${window.location.pathname}${window.location.search}` !== nextUrl) {
+      window.history.pushState({}, '', nextUrl);
     }
   };
 
@@ -74,9 +125,11 @@ function AppShell() {
 
 export function App() {
   return (
-    <ERPProvider>
-      <AppShell />
-    </ERPProvider>
+    <AppErrorBoundary>
+      <ERPProvider>
+        <AppShell />
+      </ERPProvider>
+    </AppErrorBoundary>
   );
 }
 
