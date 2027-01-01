@@ -10,7 +10,9 @@ import type {
   WhatsAppChat,
 } from '../types/erp';
 
-export const DEMO_MEDICAL_ID = 'MED-DEMO-001';
+export const DEMO_MEDICAL_ID =
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+    ?.VITE_DEFAULT_MEDICAL_ID || 'MED-DEMO-001';
 
 export interface TenantDataset {
   tenant: MedicalTenant;
@@ -23,9 +25,9 @@ export interface TenantDataset {
   printQueue: PrintQueueJob[];
 }
 
-export function createInitialDemoDataset(): TenantDataset {
+export function createInitialDemoDataset(medicalId: string = DEMO_MEDICAL_ID): TenantDataset {
   const tenant: MedicalTenant = {
-    medicalId: DEMO_MEDICAL_ID,
+    medicalId,
     profile: {
       storeName: 'Shree Sai Medico & Wellness',
       ownerName: 'Rajendra Sharma',
@@ -63,9 +65,9 @@ export function createInitialDemoDataset(): TenantDataset {
     whatsappConfig: {
       phoneNumberId: '104829105673421',
       wabaId: '293847561029384',
-      accessTokenMasked: 'EAAGm0PX4ZCps...9kL2xQ',
+      accessTokenMasked: '',
       webhookVerifyToken: 'medagent_sai_verify_2027',
-      webhookUrl: 'https://your-domain.com/api/whatsapp-webhook',
+      webhookUrl: '/api/whatsapp-webhook',
       connected: true,
       lastWebhookAt: '2027-01-01T09:42:10Z',
     },
@@ -315,7 +317,7 @@ export function createInitialDemoDataset(): TenantDataset {
           id: 'tx-ap-1',
           debit: 0,
           credit: 28450,
-          billRef: 'AP/2024-25/7310',
+          billRef: 'AP/2026-27/7310',
           date: '2026-12-12T11:20:00Z',
           mode: 'CREDIT',
           note: 'Wholesale stock purchase',
@@ -338,12 +340,12 @@ export function createInitialDemoDataset(): TenantDataset {
       phone: '912240119988',
       gstin: '27AAACC1450B1Z9',
       address: 'Lower Parel Industrial Estate, Mumbai - 400013',
-      balance: 32100,
+      balance: 31628.8,
       transactions: [
         {
           id: 'tx-cp-1',
           debit: 0,
-          credit: 32100,
+          credit: 31628.8,
           billRef: 'CP/2026/4418',
           date: '2026-12-19T14:00:00Z',
           mode: 'CREDIT',
@@ -524,7 +526,7 @@ export function createInitialDemoDataset(): TenantDataset {
       gstTotal: 70.56,
       grandTotal: 658.56,
       paymentMode: 'UPI',
-      refillReminderDate: '2027-01-01', // Due TODAY!
+      refillReminderDate: '2027-01-01',
       refillReminderSent: false,
       refillCourseLabel: '30-day BP medicine (Telma 40)',
       createdByAgent: 'BillingAgent',
@@ -676,12 +678,12 @@ export function createInitialDemoDataset(): TenantDataset {
       sourceMessageId: 'msg-ow-2',
       createdAt: '2027-01-01T09:38:00Z',
       summaryText:
-        'Purchase Bill OCR from Apollo Pharma Distributors Pvt Ltd (Inv: AP/2024-25/7412). 4 medicines detected totaling ₹14,820.00 incl. 12% GST. Confirm to add stock batches & credit supplier ledger.',
+        'Purchase Bill OCR from Apollo Pharma Distributors Pvt Ltd (Inv: AP/2026-27/7412). 4 medicines detected totaling ₹14,820.00 incl. 12% GST. Confirm to add stock batches & credit supplier ledger.',
       parsedPayload: {
         supplierName: 'Apollo Pharma Distributors Pvt Ltd',
         supplierGstin: '07AABCA4821D1Z5',
         supplierPhone: '911126814400',
-        invoiceNo: 'AP/2024-25/7412',
+        invoiceNo: 'AP/2026-27/7412',
         invoiceDate: '2027-01-01',
         sourceImageUrl: samplePurchaseBillImg,
         confidence: 97,
@@ -816,7 +818,7 @@ export function createInitialDemoDataset(): TenantDataset {
         {
           id: 'msg-ow-3',
           sender: 'WhatsAppAgent',
-          text: `🤖 *Purchase Bill Scanned (97% confidence)*\n\n• *Supplier:* Apollo Pharma Distributors Pvt Ltd\n• *Invoice No:* AP/2024-25/7412\n• *GSTIN:* 07AABCA4821D1Z5\n\n*Extracted Items (4):*\n1. Dolo 650 mg × 200 @ ₹22.00 (B: DL24018)\n2. Amlodipine 5mg × 150 @ ₹16.50 (B: AM40512)\n3. Pan-D Cap × 40 @ ₹110.00 (B: PD24119)\n4. Azithral 500 × 25 @ ₹78.28 (B: AZ24083)\n\n• *Subtotal:* ₹13,232.14\n• *GST (12%):* ₹1,587.86\n• *Grand Total:* ₹14,820.00\n\n⚠️ *DB not updated yet.* Confirm below to trigger *StockAgent* & *LedgerAgent*:`,
+          text: `🤖 *Purchase Bill Scanned (97% confidence)*\n\n• *Supplier:* Apollo Pharma Distributors Pvt Ltd\n• *Invoice No:* AP/2026-27/7412\n• *GSTIN:* 07AABCA4821D1Z5\n\n*Extracted Items (4):*\n1. Dolo 650 mg × 200 @ ₹22.00 (B: DL24018)\n2. Amlodipine 5mg × 150 @ ₹16.50 (B: AM40512)\n3. Pan-D Cap × 40 @ ₹110.00 (B: PD24119)\n4. Azithral 500 × 25 @ ₹78.28 (B: AZ24083)\n\n• *Subtotal:* ₹13,232.14\n• *GST (12%):* ₹1,587.86\n• *Grand Total:* ₹14,820.00\n\n⚠️ *DB not updated yet.* Confirm below to trigger *StockAgent* & *LedgerAgent*:`,
           mediaType: 'text',
           direction: 'outbound',
           status: 'read',
@@ -1134,7 +1136,7 @@ export function createInitialDemoDataset(): TenantDataset {
           id: 'lg-wa-1',
           timestamp: '2027-01-01T09:38:30Z',
           level: 'SUCCESS',
-          message: 'OCR extracted Apollo Pharma Inv AP/2024-25/7412 (97% confidence). Created TASK-PUR-101.',
+          message: 'OCR extracted Apollo Pharma Inv AP/2026-27/7412 (97% confidence). Created TASK-PUR-101.',
           referenceId: 'TASK-PUR-101',
         },
         {
