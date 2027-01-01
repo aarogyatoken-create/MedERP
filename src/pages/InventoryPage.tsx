@@ -41,7 +41,7 @@ export const InventoryPage: React.FC = () => {
     defaultCourseDays: 30,
   });
 
-  const alerts = useMemo(() => getExpiryAlerts(dataset.inventory, REF_TODAY), [dataset.inventory]);
+  const alerts = useMemo(() => getExpiryAlerts(dataset.inventory), [dataset.inventory]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
