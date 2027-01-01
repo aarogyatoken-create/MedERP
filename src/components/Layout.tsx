@@ -24,14 +24,36 @@ interface LayoutProps {
   children: React.ReactNode;
 }
 
+const getInitials = (name?: string): string => {
+  if (!name) return 'ME';
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'ME';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+};
+
 export const Layout: React.FC<LayoutProps> = ({ activeRoute, onNavigate, children }) => {
   const { medicalId, dataset, toasts, dismissToast } = useERP();
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  const pendingCount = dataset.pendingConfirmations.filter((p) => p.status === 'PENDING').length;
-  const unreadWa = dataset.chats.reduce((sum, c) => sum + c.unreadCount, 0);
-  const lowStockCount = dataset.inventory.filter((m) => m.stockQty <= m.reorderLevel).length;
-  const activeAgentsCount = dataset.agents.filter((a) => a.status === 'ACTIVE').length;
+  const pendingConfirmations = dataset?.pendingConfirmations ?? [];
+  const chats = dataset?.chats ?? [];
+  const inventory = dataset?.inventory ?? [];
+  const agents = dataset?.agents ?? [];
+
+  const profile = dataset?.tenant?.profile;
+  const whatsappConfig = dataset?.tenant?.whatsappConfig;
+
+  const storeName = profile?.storeName ?? 'Loading Store...';
+  const ownerInitials = getInitials(profile?.ownerName);
+  const isWhatsAppConfigured = Boolean(
+    whatsappConfig?.phoneNumberId && whatsappConfig?.wabaId
+  );
+
+  const pendingCount = pendingConfirmations.filter((p) => p.status === 'PENDING').length;
+  const unreadWa = chats.reduce((sum, c) => sum + (c.unreadCount ?? 0), 0);
+  const lowStockCount = inventory.filter((m) => m.stockQty <= m.reorderLevel).length;
+  const activeAgentsCount = agents.filter((a) => a.status === 'ACTIVE').length;
 
   const navItems: Array<{
     id: AppRoute;
@@ -98,6 +120,11 @@ export const Layout: React.FC<LayoutProps> = ({ activeRoute, onNavigate, childre
     },
   };
 
+  const handleNavigate = (route: AppRoute) => {
+    onNavigate(route);
+    setMobileOpen(false);
+  };
+
   const renderSidebarContent = () => (
     <div className="flex h-full flex-col bg-slate-900 text-slate-100">
       {/* Brand Header */}
@@ -126,9 +153,7 @@ export const Layout: React.FC<LayoutProps> = ({ activeRoute, onNavigate, childre
           <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
           Isolated Tenant
         </div>
-        <div className="mt-1 truncate text-xs font-semibold text-white">
-          {dataset.tenant.profile.storeName}
-        </div>
+        <div className="mt-1 truncate text-xs font-semibold text-white">{storeName}</div>
         <div className="mt-0.5 font-mono text-[10px] text-teal-400">
           medicals/{medicalId}
         </div>
@@ -143,10 +168,7 @@ export const Layout: React.FC<LayoutProps> = ({ activeRoute, onNavigate, childre
             <button
               key={item.id}
               id={`nav-${item.id}`}
-              onClick={() => {
-                onNavigate(item.id);
-                setMobileOpen(false);
-              }}
+              onClick={() => handleNavigate(item.id)}
               className={`group flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition-all ${
                 active
                   ? 'bg-teal-600/20 text-teal-300 ring-1 ring-teal-500/30'
@@ -176,13 +198,13 @@ export const Layout: React.FC<LayoutProps> = ({ activeRoute, onNavigate, childre
       {/* Live Agent Status Footer */}
       <div className="border-t border-slate-800/90 p-3">
         <button
-          onClick={() => onNavigate('agents')}
+          onClick={() => handleNavigate('agents')}
           className="flex w-full items-center justify-between rounded-xl bg-slate-800/70 px-3 py-2.5 text-left transition hover:bg-slate-800"
         >
           <div>
             <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
               <span className="h-2 w-2 rounded-full bg-emerald-400" />
-              {activeAgentsCount}/{dataset.agents.length} Agents Online
+              {activeAgentsCount}/{agents.length} Agents Online
             </div>
             <div className="mt-0.5 text-[10px] text-slate-400">
               {pendingCount > 0
@@ -244,12 +266,27 @@ export const Layout: React.FC<LayoutProps> = ({ activeRoute, onNavigate, childre
                 {pendingCount} Pending AI
               </button>
             )}
-            <div className="hidden items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 ring-1 ring-emerald-200/80 md:flex">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-              WhatsApp API Ready
-            </div>
-            <div className="flex h-8 w-8 items-center justify-center rounded-full bg-teal-700 text-xs font-bold text-white">
-              RS
+            <button
+              type="button"
+              onClick={() => onNavigate('settings')}
+              className={`hidden items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium ring-1 transition md:flex ${
+                isWhatsAppConfigured
+                  ? 'bg-emerald-50 text-emerald-800 ring-emerald-200/80 hover:bg-emerald-100'
+                  : 'bg-amber-50 text-amber-800 ring-amber-200/80 hover:bg-amber-100'
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  isWhatsAppConfigured ? 'bg-emerald-500' : 'bg-amber-500'
+                }`}
+              />
+              {isWhatsAppConfigured ? 'WhatsApp API Ready' : 'WhatsApp API Pending'}
+            </button>
+            <div
+              title={profile?.ownerName ?? 'Store Owner'}
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-teal-700 text-xs font-bold text-white"
+            >
+              {ownerInitials}
             </div>
           </div>
         </header>
@@ -267,7 +304,11 @@ export const Layout: React.FC<LayoutProps> = ({ activeRoute, onNavigate, childre
       </div>
 
       {/* Floating Toasts */}
-      <div className="no-print pointer-events-none fixed bottom-4 right-4 z-50 flex w-full max-w-sm flex-col gap-2 px-4 sm:px-0">
+      <div
+        role="status"
+        aria-live="polite"
+        className="no-print pointer-events-none fixed bottom-4 right-4 z-50 flex w-full max-w-sm flex-col gap-2 px-4 sm:px-0"
+      >
         {toasts.map((toast) => {
           const iconMap = {
             success: <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />,
