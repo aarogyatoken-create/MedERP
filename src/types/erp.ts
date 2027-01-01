@@ -1,12 +1,14 @@
 export type PrinterType = 'A4' | '80mm_thermal';
 
+export type GstSlab = 0 | 5 | 12 | 18;
+
 export type AgentRole =
   | 'StockAgent'
   | 'LedgerAgent'
   | 'BillingAgent'
   | 'WhatsAppAgent'
   | 'SupervisorAgent'
-  | string;
+  | (string & {});
 
 export type AgentStatus = 'ACTIVE' | 'IDLE' | 'ERROR';
 
@@ -79,7 +81,7 @@ export interface MedicineItem {
   mrp: number;
   purchaseRate: number;
   sellingRate: number;
-  gstPercent: 0 | 5 | 12 | 18;
+  gstPercent: GstSlab;
   stockQty: number;
   reorderLevel: number;
   supplierId: string;
@@ -124,7 +126,7 @@ export interface BillLineItem {
   qty: number;
   mrp?: number;
   rate: number;
-  gstPercent: number;
+  gstPercent: GstSlab;
   amount: number; // Taxable base or net line total
   gstAmount: number;
   isChronic?: boolean;
@@ -214,7 +216,7 @@ export interface ParsedPurchasePayload {
     qty: number;
     mrp: number;
     purchaseRate: number;
-    gstPercent: 0 | 5 | 12 | 18;
+    gstPercent: GstSlab;
     amount: number;
   }>;
   subtotal: number;
@@ -241,21 +243,34 @@ export interface ParsedBillPayload {
   rawTranscript?: string;
 }
 
-export interface PendingConfirmation {
+interface PendingConfirmationBase {
   id: string;
   requestedByPhone: string;
   requestedByName?: string;
   agentName: AgentRole;
-  actionType: PendingActionType;
-  parsedPayload: ParsedPurchasePayload | ParsedBillPayload | Record<string, unknown>;
   summaryText: string;
   status: PendingStatus;
   confidenceScore: number;
   sourceMessageId?: string;
+  idempotencyKey?: string;
   createdAt: string;
   resolvedAt?: string;
   resolvedBy?: string;
 }
+
+export type PendingConfirmation =
+  | (PendingConfirmationBase & {
+      actionType: 'PURCHASE_UPDATE';
+      parsedPayload: ParsedPurchasePayload;
+    })
+  | (PendingConfirmationBase & {
+      actionType: 'BILL_CREATE';
+      parsedPayload: ParsedBillPayload;
+    })
+  | (PendingConfirmationBase & {
+      actionType: 'STOCK_UPDATE';
+      parsedPayload: Record<string, unknown>;
+    });
 
 // medicals/{medicalId}/ai_agents/{agentId}
 export interface AgentLog {
