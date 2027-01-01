@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -40,8 +40,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
     simulateVoiceNoteBillingWorkflow,
   } = useERP();
 
-  const todaySalesBills = dataset.bills.filter((b) => b.type === 'SALE');
-  const todayRevenue = todaySalesBills.reduce((sum, b) => sum + b.grandTotal, 0);
+  const [submittingTaskId, setSubmittingTaskId] = useState<string | null>(null);
+
+  const saleBills = dataset.bills.filter((b) => b.type === 'SALE');
+  const totalRevenue = saleBills.reduce((sum, b) => sum + b.grandTotal, 0);
   const pendingTasks = dataset.pendingConfirmations.filter((p) => p.status === 'PENDING');
   const alerts = getExpiryAlerts(dataset.inventory);
   const upcomingRefills = dataset.bills.filter(
@@ -53,11 +55,31 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
   );
   const activeAgents = dataset.agents.filter((a) => a.status === 'ACTIVE').length;
 
+  const handleConfirm = (taskId: string) => {
+    if (submittingTaskId) return;
+    setSubmittingTaskId(taskId);
+    try {
+      confirmPendingTask(taskId);
+    } finally {
+      setSubmittingTaskId(null);
+    }
+  };
+
+  const handleReject = (taskId: string) => {
+    if (submittingTaskId) return;
+    setSubmittingTaskId(taskId);
+    try {
+      rejectPendingTask(taskId);
+    } finally {
+      setSubmittingTaskId(null);
+    }
+  };
+
   const kpis = [
     {
-      label: 'Total Sales (Active)',
-      value: `₹${todayRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
-      sub: `${todaySalesBills.length} GST invoices`,
+      label: 'Total Sales (All Active)',
+      value: `₹${totalRevenue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`,
+      sub: `${saleBills.length} GST invoices`,
       icon: IndianRupee,
       tint: 'bg-teal-50 text-teal-700',
       onClick: () => onNavigate('billing'),
@@ -108,6 +130,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
         </div>
         <div className="flex flex-wrap gap-2">
           <button
+            type="button"
             onClick={() => {
               simulatePurchasePhotoWorkflow();
               onNavigate('whatsapp');
@@ -117,6 +140,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
             Simulate Purchase Photo (A)
           </button>
           <button
+            type="button"
             onClick={() => {
               simulateVoiceNoteBillingWorkflow();
               onNavigate('whatsapp');
@@ -126,6 +150,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
             Simulate Voice Billing (B)
           </button>
           <button
+            type="button"
             onClick={() => runRefillReminderSweep()}
             className="flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-teal-800 shadow-xs transition hover:bg-teal-50"
           >
@@ -142,6 +167,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
           return (
             <button
               key={kpi.label}
+              type="button"
               onClick={kpi.onClick}
               className="group flex flex-col justify-between rounded-2xl border border-slate-200/80 bg-white p-4 text-left shadow-xs transition hover:-translate-y-0.5 hover:border-teal-300 hover:shadow-md"
             >
@@ -223,6 +249,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
               <p className="text-xs text-slate-500">Human-in-the-loop gate before DB writes</p>
             </div>
             <button
+              type="button"
               onClick={() => onNavigate('agents')}
               className="text-xs font-semibold text-teal-700 hover:underline"
             >
@@ -242,7 +269,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
             ) : (
               pendingTasks.map((task) => {
                 const isPurchase = task.actionType === 'PURCHASE_UPDATE';
-                const p = task.parsedPayload as ParsedPurchasePayload;
+                const p = isPurchase ? (task.parsedPayload as ParsedPurchasePayload) : null;
+                const isBusy = submittingTaskId === task.id;
                 return (
                   <div
                     key={task.id}
@@ -272,7 +300,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
                         {task.confidenceScore}%
                       </span>
                     </div>
-                    {isPurchase && p.grandTotal && (
+                    {p && typeof p.grandTotal === 'number' && (
                       <div className="mt-2 flex items-center justify-between rounded-lg bg-white px-2.5 py-1.5 text-[11px] ring-1 ring-slate-200/70">
                         <span className="text-slate-500">{p.items?.length || 0} batches • {p.invoiceNo}</span>
                         <span className="font-bold text-slate-900 tabular-nums">
@@ -282,16 +310,21 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
                     )}
                     <div className="mt-3 flex gap-2">
                       <button
-                        onClick={() => confirmPendingTask(task.id)}
-                        className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-teal-700"
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleConfirm(task.id)}
+                        className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-teal-700 disabled:opacity-50"
                       >
                         <Check className="h-3.5 w-3.5" />
                         Confirm & Update DB
                       </button>
                       <button
-                        onClick={() => rejectPendingTask(task.id)}
-                        className="flex items-center justify-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 transition hover:bg-rose-50 hover:text-rose-700"
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleReject(task.id)}
+                        className="flex items-center justify-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 transition hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50"
                         title="Reject task"
+                        aria-label={`Reject task ${task.id}`}
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
@@ -313,6 +346,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
               <p className="text-xs text-slate-500">Chronic courses detected automatically by BillingAgent</p>
             </div>
             <button
+              type="button"
               onClick={() => runRefillReminderSweep()}
               className="flex items-center gap-1 rounded-lg bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-teal-700 transition hover:bg-teal-100"
             >
@@ -365,6 +399,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
               <p className="text-xs text-slate-500">5 core agents + dynamically hired specialists</p>
             </div>
             <button
+              type="button"
               onClick={() => onNavigate('agents')}
               className="text-xs font-semibold text-teal-700 hover:underline"
             >
@@ -373,9 +408,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
           </div>
           <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {dataset.agents.map((ag) => (
-              <div
+              <button
                 key={ag.id}
-                className="flex items-center justify-between rounded-xl border border-slate-200/80 px-3 py-2.5"
+                type="button"
+                onClick={() => onNavigate('agents')}
+                className="flex items-center justify-between rounded-xl border border-slate-200/80 px-3 py-2.5 text-left transition hover:border-teal-300 hover:bg-slate-50"
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
@@ -394,8 +431,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
                     {ag.tasksCompleted} tasks • {ag.successRate}% ok
                   </div>
                 </div>
-                {ag.status === 'ERROR' && <AlertTriangle className="h-4 w-4 text-rose-500" />}
-              </div>
+                {ag.status === 'ERROR' && <AlertTriangle className="h-4 w-4 shrink-0 text-rose-500" />}
+              </button>
             ))}
           </div>
         </section>
