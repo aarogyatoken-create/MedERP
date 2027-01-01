@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import {
   collection,
   doc,
@@ -193,9 +193,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [firestoreSynced, setFirestoreSynced] = useState(false);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
 
-  const toastTimersRef = useRef>(new Map());
-  const dbRef = useRef<Firestore | null>(null);
-  const hydratingRef = useRef<boolean>(false);
+  const toastTimersRef = React.useRef>(new Map());
+  const dbRef = React.useRef<Firestore | null>(null);
+  const hydratingRef = React.useRef<boolean>(false);
 
   // Persist locally & optionally mirror root tenant state to Firestore when configured
   useEffect(() => {
