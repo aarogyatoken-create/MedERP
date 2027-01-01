@@ -23,14 +23,14 @@ service cloud.firestore {
     function isOwner(medicalId) {
       return belongsToMedical(medicalId) && (
         request.auth.token.role == 'OWNER' ||
-        get(/databases/$(database)/documents/medicals/$(medicalId)/members/$(request.auth.uid)).data.role == 'OWNER'
+        get(/databases/$(database)/documents/medicals/$(medicalId)/members/$(request.auth.uid)).data.get('role', '') == 'OWNER'
       );
     }
 
     function hasPermission(medicalId, perm) {
       return isOwner(medicalId) || (
         belongsToMedical(medicalId) &&
-        perm in get(/databases/$(database)/documents/medicals/$(medicalId)/members/$(request.auth.uid)).data.permissions
+        perm in get(/databases/$(database)/documents/medicals/$(medicalId)/members/$(request.auth.uid)).data.get('permissions', [])
       );
     }
 
@@ -39,9 +39,9 @@ service cloud.firestore {
       allow read: if belongsToMedical(medicalId);
       allow create: if isAuthenticated() && request.auth.token.medicalId == medicalId;
       allow update: if isOwner(medicalId)
-        // Prevent client-side writes to encrypted WhatsApp access token
-        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['whatsappConfig'])
-            || !('accessTokenEncrypted' in request.resource.data.whatsappConfig));
+        // Prevent client-side overwrite or wipe of encrypted WhatsApp access token
+        && request.resource.data.get('whatsappConfig', {}).get('accessTokenEncrypted', '')
+           == resource.data.get('whatsappConfig', {}).get('accessTokenEncrypted', '');
       allow delete: if false;
 
       // Staff membership docs (managed by OWNER or Admin SDK)
@@ -97,7 +97,8 @@ service cloud.firestore {
       // AI Pending Confirmations (Human-in-the-loop gate before DB mutation)
       match /pending_confirmations/{taskId} {
         allow read: if belongsToMedical(medicalId);
-        allow create: if hasPermission(medicalId, 'agents:write');
+        allow create: if hasPermission(medicalId, 'agents:write')
+          && request.resource.data.status == 'PENDING';
         allow update: if hasPermission(medicalId, 'agents:approve')
           && resource.data.status == 'PENDING'
           && request.resource.data.status in ['CONFIRMED', 'REJECTED'];
