@@ -124,6 +124,12 @@ interface ERPContextValue {
 
 const ERPContext = createContext<ERPContextValue | null>(null);
 
+function normalizeGstPercent(value: unknown): MedicineItem['gstPercent'] {
+  const n = Number(value);
+  if (n === 5 || n === 12 || n === 18) return n;
+  return 0;
+}
+
 function getOptionalFirestore(): Firestore | null {
   try {
     const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
@@ -189,7 +195,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const toastTimersRef = useRef>(new Map());
   const dbRef = useRef<Firestore | null>(null);
-  const hydratingRef = useRef(false);
+  const hydratingRef = useRef<boolean>(false);
 
   // Persist locally & optionally mirror root tenant state to Firestore when configured
   useEffect(() => {
@@ -275,7 +281,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           collection(db, 'medicals', medicalId, subPath),
           (snap) => {
             if (snap.empty) return;
-            const items = snap.docs.map((d) => ({ ...(d.data() as Record<string, unknown>), id: d.id }) as unknown as T);
+            const items = snap.docs.map(
+              (d) => ({ ...(d.data() as Record<string, unknown>), id: d.id }) as unknown as T
+            );
             hydratingRef.current = true;
             setDataset((prev) => apply(prev, items));
             setFirestoreSynced(true);
@@ -299,7 +307,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         mrp: Number(m.mrp) || 0,
         purchaseRate: Number(m.purchaseRate) || 0,
         sellingRate: Number(m.sellingRate) || 0,
-        gstPercent: Number(m.gstPercent) || 0,
+        gstPercent: normalizeGstPercent(m.gstPercent),
       })),
     }));
     mirrorCollection<BillRecord>('bills', (prev, items) => ({
@@ -798,7 +806,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 mrp: pItem.mrp,
                 purchaseRate: pItem.purchaseRate,
                 sellingRate: Number((pItem.mrp * 0.92).toFixed(2)),
-                gstPercent: pItem.gstPercent,
+                gstPercent: normalizeGstPercent(pItem.gstPercent),
                 stockQty: Number(pItem.qty),
                 reorderLevel: 20,
                 supplierId: supplierLedgerId,
@@ -821,7 +829,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               qty: it.qty,
               mrp: it.mrp,
               rate: it.purchaseRate,
-              gstPercent: it.gstPercent,
+              gstPercent: normalizeGstPercent(it.gstPercent),
               amount: it.amount,
               gstAmount: Number(((it.amount * it.gstPercent) / 100).toFixed(2)),
             })),
