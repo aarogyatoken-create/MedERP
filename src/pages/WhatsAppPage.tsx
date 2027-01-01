@@ -73,7 +73,9 @@ export const WhatsAppPage: React.FC = () => {
   const [sendAsInbound, setSendAsInbound] = useState(false);
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const [zoomImage, setZoomImage] = useState<string | null>(null);
+  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const hasMountedScrollRef = useRef(false);
 
   const pendingTaskByPhone = useMemo(() => {
     const map = new Map<string, number>();
@@ -130,12 +132,44 @@ export const WhatsAppPage: React.FC = () => {
   }, [activeChat, dataset.pendingConfirmations]);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const behavior = hasMountedScrollRef.current ? 'smooth' : 'auto';
+    hasMountedScrollRef.current = true;
+    messagesEndRef.current?.scrollIntoView({ behavior });
   }, [activeChat?.messages.length, activeChat?.contactPhone]);
+
+  useEffect(() => {
+    if (!zoomImage) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setZoomImage(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [zoomImage]);
+
+  const handleConfirm = (taskId: string) => {
+    if (busyTaskId) return;
+    setBusyTaskId(taskId);
+    try {
+      confirmPendingTask(taskId);
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
+
+  const handleReject = (taskId: string) => {
+    if (busyTaskId) return;
+    setBusyTaskId(taskId);
+    try {
+      rejectPendingTask(taskId);
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
 
   const handleSelectChat = (phone: string) => {
     setSelectedPhone(phone);
     markChatRead(phone);
+    setShowEmoji(false);
   };
 
   const handleSend = (e: React.FormEvent) => {
@@ -177,6 +211,7 @@ export const WhatsAppPage: React.FC = () => {
             ).map(([id, label]) => (
               <button
                 key={id}
+                type="button"
                 onClick={() => setFilter(id)}
                 className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-semibold transition ${
                   filter === id
@@ -193,6 +228,7 @@ export const WhatsAppPage: React.FC = () => {
         {/* Demo Workflow Triggers */}
         <div className="flex gap-1.5 border-b border-slate-100 bg-slate-50 px-3 py-2">
           <button
+            type="button"
             onClick={simulatePurchasePhotoWorkflow}
             className="flex-1 rounded-lg bg-white px-2 py-1 text-[10px] font-semibold text-teal-800 ring-1 ring-slate-200 hover:bg-teal-50"
             title="Simulate Owner sending Purchase Bill Photo"
@@ -200,6 +236,7 @@ export const WhatsAppPage: React.FC = () => {
             + Photo Bill
           </button>
           <button
+            type="button"
             onClick={() => simulateVoiceNoteBillingWorkflow()}
             className="flex-1 rounded-lg bg-white px-2 py-1 text-[10px] font-semibold text-teal-800 ring-1 ring-slate-200 hover:bg-teal-50"
             title="Simulate Staff sending Voice Note Bill"
@@ -207,6 +244,7 @@ export const WhatsAppPage: React.FC = () => {
             + Voice Bill
           </button>
           <button
+            type="button"
             onClick={() => runRefillReminderSweep()}
             className="flex-1 rounded-lg bg-white px-2 py-1 text-[10px] font-semibold text-emerald-800 ring-1 ring-slate-200 hover:bg-emerald-50"
             title="Send due patient refill reminders"
@@ -216,13 +254,14 @@ export const WhatsAppPage: React.FC = () => {
         </div>
 
         {/* Chat Items */}
-        <div className="max-h-56 flex-1 overflow-y-auto divide-y divide-slate-100 lg:max-h-none">
+        <div className="max-h-56 flex-1 divide-y divide-slate-100 overflow-y-auto lg:max-h-none">
           {filteredChats.map((chat) => {
             const active = activeChat?.contactPhone === chat.contactPhone;
             const pCount = pendingTaskByPhone.get(chat.contactPhone) || 0;
             return (
               <button
                 key={chat.contactPhone}
+                type="button"
                 onClick={() => handleSelectChat(chat.contactPhone)}
                 className={`flex w-full items-start gap-3 px-3.5 py-3 text-left transition ${
                   active ? 'bg-teal-50/80' : 'hover:bg-slate-50'
@@ -255,17 +294,17 @@ export const WhatsAppPage: React.FC = () => {
                   </div>
                   <div className="mt-0.5 flex items-center gap-1.5">
                     {chat.isAllowedStaff && (
-                      <span className="rounded bg-slate-200 px-1 py-0.2 text-[9px] font-bold uppercase text-slate-700">
+                      <span className="rounded bg-slate-200 px-1 py-0.5 text-[9px] font-bold uppercase text-slate-700">
                         {chat.staffRole}
                       </span>
                     )}
                     {chat.aiPaused && (
-                      <span className="rounded bg-amber-100 px-1 text-[9px] font-bold text-amber-800">
+                      <span className="rounded bg-amber-100 px-1 py-0.5 text-[9px] font-bold text-amber-800">
                         Manual
                       </span>
                     )}
                     {pCount > 0 && (
-                      <span className="rounded bg-teal-100 px-1 text-[9px] font-bold text-teal-800">
+                      <span className="rounded bg-teal-100 px-1 py-0.5 text-[9px] font-bold text-teal-800">
                         {pCount} pending
                       </span>
                     )}
@@ -291,7 +330,7 @@ export const WhatsAppPage: React.FC = () => {
           <>
             {/* Chat Header */}
             <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5">
-              <div className="flex items-center gap-3 min-w-0">
+              <div className="flex min-w-0 items-center gap-3">
                 <div
                   className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white ${
                     activeChat.isAllowedStaff ? 'bg-slate-800' : 'bg-teal-600'
@@ -325,6 +364,7 @@ export const WhatsAppPage: React.FC = () => {
 
               {/* Pause/Resume AI Auto-Reply Toggle */}
               <button
+                type="button"
                 onClick={() => toggleChatAiPaused(activeChat.contactPhone)}
                 className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold transition ${
                   activeChat.aiPaused
@@ -377,6 +417,7 @@ export const WhatsAppPage: React.FC = () => {
                       {/* Image Attachment (Purchase Bill Photo) */}
                       {msg.mediaType === 'image' && msg.mediaUrl && (
                         <button
+                          type="button"
                           onClick={() => setZoomImage(msg.mediaUrl!)}
                           className="mb-2 block overflow-hidden rounded-xl border border-slate-200/80 text-left transition hover:opacity-95"
                         >
@@ -392,10 +433,12 @@ export const WhatsAppPage: React.FC = () => {
                       {msg.mediaType === 'audio' && (
                         <div className="mb-2 flex items-center gap-2.5 rounded-xl bg-slate-900/5 px-3 py-2">
                           <button
+                            type="button"
                             onClick={() =>
                               setPlayingAudioId(playingAudioId === msg.id ? null : msg.id)
                             }
                             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-teal-600 text-white hover:bg-teal-700"
+                            aria-label={playingAudioId === msg.id ? 'Pause voice note' : 'Play voice note'}
                           >
                             {playingAudioId === msg.id ? (
                               <PauseCircle className="h-4 w-4" />
@@ -441,16 +484,20 @@ export const WhatsAppPage: React.FC = () => {
                           {msg.linkedBillId && (
                             <div className="flex shrink-0 gap-1">
                               <button
+                                type="button"
                                 onClick={() => downloadBillPdf(msg.linkedBillId!)}
                                 className="rounded-lg bg-slate-100 p-1.5 text-slate-700 hover:bg-slate-200"
                                 title="Download PDF"
+                                aria-label="Download PDF"
                               >
                                 <Download className="h-3.5 w-3.5" />
                               </button>
                               <button
+                                type="button"
                                 onClick={() => triggerPrintBill(msg.linkedBillId!)}
                                 className="rounded-lg bg-teal-600 p-1.5 text-white hover:bg-teal-700"
                                 title="Instant Print"
+                                aria-label="Instant Print"
                               >
                                 <Printer className="h-3.5 w-3.5" />
                               </button>
@@ -466,19 +513,22 @@ export const WhatsAppPage: React.FC = () => {
                       {msg.interactiveButtons && msg.interactiveButtons.length > 0 && (
                         <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-slate-300/60 pt-2">
                           {msg.interactiveButtons.map((btn) => {
+                            const isTaskAction =
+                              btn.action === 'CONFIRM_TASK' || btn.action === 'REJECT_TASK';
+                            const isTaskBusy = Boolean(btn.targetId && busyTaskId === btn.targetId);
                             const disabled =
-                              (btn.action === 'CONFIRM_TASK' || btn.action === 'REJECT_TASK') &&
-                              linkedTask &&
-                              linkedTask.status !== 'PENDING';
+                              isTaskBusy ||
+                              (isTaskAction && linkedTask && linkedTask.status !== 'PENDING');
                             return (
                               <button
                                 key={btn.id}
+                                type="button"
                                 disabled={disabled}
                                 onClick={() => {
                                   if (btn.action === 'CONFIRM_TASK' && btn.targetId) {
-                                    confirmPendingTask(btn.targetId);
+                                    handleConfirm(btn.targetId);
                                   } else if (btn.action === 'REJECT_TASK' && btn.targetId) {
-                                    rejectPendingTask(btn.targetId);
+                                    handleReject(btn.targetId);
                                   } else if (btn.action === 'PRINT_BILL' && btn.targetId) {
                                     triggerPrintBill(btn.targetId);
                                   }
@@ -493,7 +543,9 @@ export const WhatsAppPage: React.FC = () => {
                               >
                                 {btn.action === 'PRINT_BILL' && <Printer className="h-3 w-3" />}
                                 {btn.action === 'CONFIRM_TASK' && <Check className="h-3 w-3" />}
-                                {disabled && linkedTask ? `${linkedTask.status}` : btn.label}
+                                {isTaskAction && linkedTask && linkedTask.status !== 'PENDING'
+                                  ? `${linkedTask.status}`
+                                  : btn.label}
                               </button>
                             );
                           })}
@@ -519,6 +571,7 @@ export const WhatsAppPage: React.FC = () => {
                   {EMOJIS.map((em) => (
                     <button
                       key={em}
+                      type="button"
                       onClick={() => setDraft((d) => `${d}${em}`)}
                       className="rounded p-1.5 text-lg hover:bg-slate-100"
                     >
@@ -636,7 +689,9 @@ export const WhatsAppPage: React.FC = () => {
               ) : (
                 <div className="space-y-2.5">
                   {activePendingTasks.map((task) => {
-                    const p = task.parsedPayload as ParsedPurchasePayload;
+                    const isPurchase = task.actionType === 'PURCHASE_UPDATE';
+                    const p = isPurchase ? (task.parsedPayload as ParsedPurchasePayload) : null;
+                    const isBusy = busyTaskId === task.id;
                     return (
                       <div
                         key={task.id}
@@ -649,22 +704,26 @@ export const WhatsAppPage: React.FC = () => {
                           </span>
                         </div>
                         <p className="mt-1 text-[11px] text-amber-900/90">{task.summaryText}</p>
-                        {task.actionType === 'PURCHASE_UPDATE' && p.grandTotal && (
+                        {p && typeof p.grandTotal === 'number' && (
                           <div className="mt-2 font-mono text-[11px] font-bold text-slate-900">
-                            Total: ₹{p.grandTotal.toFixed(2)} ({p.items?.length} batches)
+                            Total: ₹{p.grandTotal.toFixed(2)} ({p.items?.length || 0} batches)
                           </div>
                         )}
                         <div className="mt-2.5 flex gap-1.5">
                           <button
-                            onClick={() => confirmPendingTask(task.id)}
-                            className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-teal-700 py-1.5 text-[11px] font-semibold text-white hover:bg-teal-800"
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleConfirm(task.id)}
+                            className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-teal-700 py-1.5 text-[11px] font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
                           >
                             <Check className="h-3 w-3" />
                             Confirm
                           </button>
                           <button
-                            onClick={() => rejectPendingTask(task.id)}
-                            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleReject(task.id)}
+                            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
                           >
                             Reject
                           </button>
@@ -738,9 +797,11 @@ export const WhatsAppPage: React.FC = () => {
                       </div>
                     </div>
                     <button
+                      type="button"
                       onClick={() => triggerPrintBill(bill.id)}
                       className="rounded-lg bg-slate-100 p-1.5 text-slate-700 hover:bg-teal-600 hover:text-white"
                       title="Print bill"
+                      aria-label={`Print bill ${bill.billNo}`}
                     >
                       <Printer className="h-3.5 w-3.5" />
                     </button>
@@ -764,6 +825,7 @@ export const WhatsAppPage: React.FC = () => {
           onClick={() => setZoomImage(null)}
         >
           <button
+            type="button"
             onClick={() => setZoomImage(null)}
             className="absolute right-4 top-4 rounded-full bg-white/15 p-2 text-white hover:bg-white/25"
             aria-label="Close image preview"
