@@ -10,14 +10,23 @@ import {
 } from 'firebase/firestore';
 import { getStorage, type FirebaseStorage } from 'firebase/storage';
 
+const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+
 const firebaseConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || '',
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || '',
+  apiKey: (env?.VITE_FIREBASE_API_KEY || '').trim(),
+  authDomain: (env?.VITE_FIREBASE_AUTH_DOMAIN || '').trim(),
+  projectId: (env?.VITE_FIREBASE_PROJECT_ID || '').trim(),
+  storageBucket: (env?.VITE_FIREBASE_STORAGE_BUCKET || '').trim(),
+  messagingSenderId: (env?.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim(),
+  appId: (env?.VITE_FIREBASE_APP_ID || '').trim(),
 };
+
+const PLACEHOLDER_PATTERNS = ['your_', 'demo', 'placeholder', 'changeme'];
+
+function looksLikePlaceholder(value: string): boolean {
+  const lower = value.toLowerCase();
+  return PLACEHOLDER_PATTERNS.some((p) => lower.includes(p));
+}
 
 /**
  * Returns true when real Firebase credentials are provided via .env.
@@ -27,7 +36,9 @@ const firebaseConfig = {
 export const isFirebaseConfigured = Boolean(
   firebaseConfig.apiKey &&
     firebaseConfig.projectId &&
-    !firebaseConfig.apiKey.includes('your_')
+    firebaseConfig.appId &&
+    !looksLikePlaceholder(firebaseConfig.apiKey) &&
+    !looksLikePlaceholder(firebaseConfig.projectId)
 );
 
 let app: FirebaseApp | null = null;
@@ -44,29 +55,42 @@ if (isFirebaseConfigured) {
 
 export { app, auth, db, storage };
 
+function assertSafeSegment(value: string, label: string): string {
+  const trimmed = value.trim();
+  if (
+    !trimmed ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('..') ||
+    /%2f/i.test(trimmed) ||
+    /\s/.test(trimmed)
+  ) {
+    throw new Error(`Invalid ${label}: "${value}"`);
+  }
+  return trimmed;
+}
+
 /**
  * Strictly scoped multi-tenant Firestore path helpers.
  * Every query MUST route through `medicalId` so no tenant can cross boundaries.
  */
 export function getTenantPaths(medicalId: string) {
-  if (!medicalId || medicalId.includes('/')) {
-    throw new Error(`Invalid medicalId: "${medicalId}"`);
-  }
+  const safeMedicalId = assertSafeSegment(medicalId, 'medicalId');
 
   return {
-    root: `medicals/${medicalId}`,
-    inventory: `medicals/${medicalId}/inventory`,
-    ledgers: `medicals/${medicalId}/ledgers`,
+    root: `medicals/${safeMedicalId}`,
+    inventory: `medicals/${safeMedicalId}/inventory`,
+    ledgers: `medicals/${safeMedicalId}/ledgers`,
     ledgerTransactions: (ledgerId: string) =>
-      `medicals/${medicalId}/ledgers/${ledgerId}/transactions`,
-    bills: `medicals/${medicalId}/bills`,
-    whatsappChats: `medicals/${medicalId}/whatsapp_chats`,
+      `medicals/${safeMedicalId}/ledgers/${assertSafeSegment(ledgerId, 'ledgerId')}/transactions`,
+    bills: `medicals/${safeMedicalId}/bills`,
+    whatsappChats: `medicals/${safeMedicalId}/whatsapp_chats`,
     chatMessages: (contactPhone: string) =>
-      `medicals/${medicalId}/whatsapp_chats/${contactPhone}/messages`,
-    pendingConfirmations: `medicals/${medicalId}/pending_confirmations`,
-    aiAgents: `medicals/${medicalId}/ai_agents`,
+      `medicals/${safeMedicalId}/whatsapp_chats/${assertSafeSegment(contactPhone, 'contactPhone')}/messages`,
+    pendingConfirmations: `medicals/${safeMedicalId}/pending_confirmations`,
+    aiAgents: `medicals/${safeMedicalId}/ai_agents`,
     agentLogs: (agentId: string) =>
-      `medicals/${medicalId}/ai_agents/${agentId}/logs`,
+      `medicals/${safeMedicalId}/ai_agents/${assertSafeSegment(agentId, 'agentId')}/logs`,
   };
 }
 
