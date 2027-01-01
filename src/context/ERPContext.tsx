@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useState, useCallback, use
 import {
   collection,
   doc,
+  getFirestore,
   onSnapshot,
   setDoc,
   type Firestore,
@@ -125,8 +126,9 @@ const ERPContext = createContext<ERPContextValue | null>(null);
 
 function getOptionalFirestore(): Firestore | null {
   try {
-    const apiKey = import.meta.env.VITE_FIREBASE_API_KEY;
-    const projectId = import.meta.env.VITE_FIREBASE_PROJECT_ID;
+    const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    const apiKey = env?.VITE_FIREBASE_API_KEY;
+    const projectId = env?.VITE_FIREBASE_PROJECT_ID;
     if (!apiKey || !projectId) return null;
 
     const app =
@@ -134,24 +136,17 @@ function getOptionalFirestore(): Firestore | null {
         ? getApps()[0]
         : initializeApp({
             apiKey,
-            authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+            authDomain: env?.VITE_FIREBASE_AUTH_DOMAIN,
             projectId,
-            storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
-            messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-            appId: import.meta.env.VITE_FIREBASE_APP_ID,
+            storageBucket: env?.VITE_FIREBASE_STORAGE_BUCKET,
+            messagingSenderId: env?.VITE_FIREBASE_MESSAGING_SENDER_ID,
+            appId: env?.VITE_FIREBASE_APP_ID,
           });
 
-    return initializeFirestoreOrGet(app);
+    return getFirestore(app);
   } catch {
     return null;
   }
-}
-
-function initializeFirestoreOrGet(app: ReturnType<typeof initializeApp>): Firestore {
-  // Lazy import avoids circular issues if bundler tree-shakes
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const { getFirestore } = require('firebase/firestore') as typeof import('firebase/firestore');
-  return getFirestore(app);
 }
 
 function loadDataset(medicalId: string): TenantDataset {
@@ -186,12 +181,13 @@ function matchMedicineIndex(inventory: MedicineItem[], item: { medicineId?: stri
 }
 
 export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const medicalId = import.meta.env.VITE_DEFAULT_MEDICAL_ID || DEMO_MEDICAL_ID;
+  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+  const medicalId = env?.VITE_DEFAULT_MEDICAL_ID || DEMO_MEDICAL_ID;
   const [dataset, setDataset] = useState<TenantDataset>(() => loadDataset(medicalId));
   const [firestoreSynced, setFirestoreSynced] = useState(false);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
 
-  const toastTimersRef = useRef>>(new Map());
+  const toastTimersRef = useRef>(new Map());
   const dbRef = useRef<Firestore | null>(null);
   const hydratingRef = useRef(false);
 
@@ -260,7 +256,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             },
           }));
           setFirestoreSynced(true);
-          setTimeout(() => {
+          window.setTimeout(() => {
             hydratingRef.current = false;
           }, 0);
         },
@@ -279,11 +275,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           collection(db, 'medicals', medicalId, subPath),
           (snap) => {
             if (snap.empty) return;
-            const items = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as unknown as T);
+            const items = snap.docs.map((d) => ({ ...(d.data() as Record<string, unknown>), id: d.id }) as unknown as T);
             hydratingRef.current = true;
             setDataset((prev) => apply(prev, items));
             setFirestoreSynced(true);
-            setTimeout(() => {
+            window.setTimeout(() => {
               hydratingRef.current = false;
             }, 0);
           },
@@ -294,8 +290,27 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
     };
 
-    mirrorCollection<MedicineItem>('inventory', (prev, items) => ({ ...prev, inventory: items }));
-    mirrorCollection<BillRecord>('bills', (prev, items) => ({ ...prev, bills: items }));
+    mirrorCollection<MedicineItem>('inventory', (prev, items) => ({
+      ...prev,
+      inventory: items.map((m) => ({
+        ...m,
+        stockQty: Number(m.stockQty) || 0,
+        reorderLevel: Number(m.reorderLevel) || 0,
+        mrp: Number(m.mrp) || 0,
+        purchaseRate: Number(m.purchaseRate) || 0,
+        sellingRate: Number(m.sellingRate) || 0,
+        gstPercent: Number(m.gstPercent) || 0,
+      })),
+    }));
+    mirrorCollection<BillRecord>('bills', (prev, items) => ({
+      ...prev,
+      bills: items.map((b) => ({
+        ...b,
+        subtotal: Number(b.subtotal) || 0,
+        gstTotal: Number(b.gstTotal) || 0,
+        grandTotal: Number(b.grandTotal) || 0,
+      })),
+    }));
     mirrorCollection<PendingConfirmation>('pending_confirmations', (prev, items) => ({
       ...prev,
       pendingConfirmations: items,
@@ -309,32 +324,29 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     const timers = toastTimersRef.current;
     return () => {
-      timers.forEach((timer) => clearTimeout(timer));
+      timers.forEach((timerId: number) => window.clearTimeout(timerId));
       timers.clear();
     };
   }, []);
 
   const dismissToast = useCallback((id: string) => {
     const existing = toastTimersRef.current.get(id);
-    if (existing) {
-      clearTimeout(existing);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
       toastTimersRef.current.delete(id);
     }
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const pushToast = useCallback(
-    (toast: Omit<ToastNotice, 'id'>) => {
-      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
-      setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
-      const timer = setTimeout(() => {
-        toastTimersRef.current.delete(id);
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 4200);
-      toastTimersRef.current.set(id, timer);
-    },
-    []
-  );
+  const pushToast = useCallback((toast: Omit<ToastNotice, 'id'>) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
+    const timer = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+    toastTimersRef.current.set(id, timer);
+  }, []);
 
   const appendAgentLog = (
     agents: TenantDataset['agents'],
@@ -388,7 +400,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (!line) return med;
           return {
             ...med,
-            stockQty: Math.max(0, med.stockQty - line.qty),
+            stockQty: Math.max(0, Number(med.stockQty) - Number(line.qty)),
           };
         });
 
@@ -428,7 +440,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ...target,
             balance:
               bill.paymentMode === 'CREDIT'
-                ? Number((target.balance + grandTotal).toFixed(2))
+                ? Number((Number(target.balance) + grandTotal).toFixed(2))
                 : target.balance,
             transactions: [...txs, ...target.transactions],
           };
@@ -630,7 +642,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return {
         ...prev,
         inventory: prev.inventory.map((m) =>
-          m.id === medicineId ? { ...m, stockQty: Math.max(0, m.stockQty + delta) } : m
+          m.id === medicineId ? { ...m, stockQty: Math.max(0, Number(m.stockQty) + delta) } : m
         ),
         agents: appendAgentLog(
           prev.agents,
@@ -664,7 +676,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             l.id === ledgerId
               ? {
                   ...l,
-                  balance: Number((l.balance - amount).toFixed(2)),
+                  balance: Number((Number(l.balance) - amount).toFixed(2)),
                   transactions: [tx, ...l.transactions],
                 }
               : l
@@ -748,7 +760,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             supplierLedgerId = nextLedgers[supIdx].id;
             nextLedgers[supIdx] = {
               ...nextLedgers[supIdx],
-              balance: Number((nextLedgers[supIdx].balance + payload.grandTotal).toFixed(2)),
+              balance: Number((Number(nextLedgers[supIdx].balance) + payload.grandTotal).toFixed(2)),
               transactions: [tx, ...nextLedgers[supIdx].transactions],
             };
           } else {
@@ -773,7 +785,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 expiryDate: pItem.expiryDate,
                 mrp: pItem.mrp,
                 purchaseRate: pItem.purchaseRate,
-                stockQty: nextInventory[idx].stockQty + pItem.qty,
+                stockQty: Number(nextInventory[idx].stockQty) + Number(pItem.qty),
               };
             } else {
               nextInventory.unshift({
@@ -787,7 +799,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 purchaseRate: pItem.purchaseRate,
                 sellingRate: Number((pItem.mrp * 0.92).toFixed(2)),
                 gstPercent: pItem.gstPercent,
-                stockQty: pItem.qty,
+                stockQty: Number(pItem.qty),
                 reorderLevel: 20,
                 supplierId: supplierLedgerId,
               });
@@ -1215,7 +1227,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             .filter((x): x is BillLineItem => Boolean(x));
 
           if (resolvedItems.length > 0) {
-            setTimeout(() => {
+            window.setTimeout(() => {
               createSaleBill({
                 patientName: parsed.patientName,
                 patientPhone: parsed.patientPhone,
@@ -1254,12 +1266,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const simulatePurchasePhotoWorkflow = useCallback(() => {
     const now = new Date().toISOString();
     const taskId = `TASK-PUR-${String(Date.now()).slice(-3)}`;
-    const ownerEntry =
-      dataset.tenant.allowedWhatsAppNumbers.find((n) => n.active) ||
-      dataset.chats.find((c) => c.isAllowedStaff);
-    const requesterPhone = ownerEntry?.phone || '';
+    const allowedEntry = dataset.tenant.allowedWhatsAppNumbers.find((n) => n.active);
+    const staffChat = dataset.chats.find((c) => c.isAllowedStaff);
+    const requesterPhone = allowedEntry?.phone || staffChat?.contactPhone || '';
     const requesterName =
-      ('name' in (ownerEntry || {}) ? (ownerEntry as AllowedWhatsAppNumber).name : undefined) ||
+      allowedEntry?.name ||
+      staffChat?.contactName ||
       dataset.tenant.profile.ownerName ||
       'Authorized Staff';
 
@@ -1380,8 +1392,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const sample =
         customText ||
         'Patient Rajesh, Dolo 650 10 qty, Amlodipine 15 qty (15 din BP ki dawai)';
-      const targetChat =
-        dataset.chats.find((c) => c.isAllowedStaff) || dataset.chats[0];
+      const targetChat = dataset.chats.find((c) => c.isAllowedStaff) || dataset.chats[0];
       if (!targetChat) return;
       sendChatMessage(targetChat.contactPhone, sample, true);
       pushToast({
