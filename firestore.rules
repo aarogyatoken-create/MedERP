@@ -1,0 +1,126 @@
+rules_version = '2';
+
+// Multi-Tenant Pharmacy ERP — Strict Tenant Isolation Rules
+// Every document belongs to /medicals/{medicalId}/...
+// No medical store can ever read or write another store's data.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Primary tenant guard: checks Firebase Auth custom claim `medicalId`
+    // (or membership doc for secondary staff accounts)
+    function belongsToMedical(medicalId) {
+      return isAuthenticated() && (
+        request.auth.token.medicalId == medicalId ||
+        exists(/databases/$(database)/documents/medicals/$(medicalId)/members/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(medicalId) {
+      return belongsToMedical(medicalId) && (
+        request.auth.token.role == 'OWNER' ||
+        get(/databases/$(database)/documents/medicals/$(medicalId)/members/$(request.auth.uid)).data.role == 'OWNER'
+      );
+    }
+
+    function hasPermission(medicalId, perm) {
+      return isOwner(medicalId) || (
+        belongsToMedical(medicalId) &&
+        perm in get(/databases/$(database)/documents/medicals/$(medicalId)/members/$(request.auth.uid)).data.permissions
+      );
+    }
+
+    // Root medical store document
+    match /medicals/{medicalId} {
+      allow read: if belongsToMedical(medicalId);
+      allow create: if isAuthenticated() && request.auth.token.medicalId == medicalId;
+      allow update: if isOwner(medicalId)
+        // Prevent client-side writes to encrypted WhatsApp access token
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['whatsappConfig'])
+            || !('accessTokenEncrypted' in request.resource.data.whatsappConfig));
+      allow delete: if false;
+
+      // Staff membership docs (managed by OWNER or Admin SDK)
+      match /members/{uid} {
+        allow read: if belongsToMedical(medicalId);
+        allow write: if isOwner(medicalId);
+      }
+
+      // Batch-wise Inventory
+      match /inventory/{medicineId} {
+        allow read: if belongsToMedical(medicalId);
+        allow create, update: if hasPermission(medicalId, 'inventory:write');
+        allow delete: if isOwner(medicalId);
+      }
+
+      // Supplier & Customer Ledgers
+      match /ledgers/{ledgerId} {
+        allow read: if belongsToMedical(medicalId);
+        allow create, update: if hasPermission(medicalId, 'ledgers:write');
+        allow delete: if isOwner(medicalId);
+
+        match /transactions/{txId} {
+          allow read: if belongsToMedical(medicalId);
+          allow create: if hasPermission(medicalId, 'ledgers:write');
+          allow update, delete: if false; // Immutable double-entry ledger audit log
+        }
+      }
+
+      // GST Bills (Sales & Purchases)
+      match /bills/{billId} {
+        allow read: if belongsToMedical(medicalId);
+        allow create: if hasPermission(medicalId, 'billing:write');
+        allow update: if hasPermission(medicalId, 'billing:write')
+          && request.resource.data.billNo == resource.data.billNo;
+        allow delete: if false; // GST invoices must never be deleted; issue credit note instead
+      }
+
+      // WhatsApp Chats & Messages
+      match /whatsapp_chats/{contactPhone} {
+        allow read: if belongsToMedical(medicalId);
+        allow create, update: if hasPermission(medicalId, 'whatsapp:write');
+        allow delete: if isOwner(medicalId);
+
+        match /messages/{messageId} {
+          allow read: if belongsToMedical(medicalId);
+          allow create: if hasPermission(medicalId, 'whatsapp:write');
+          allow update: if hasPermission(medicalId, 'whatsapp:write')
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
+          allow delete: if false;
+        }
+      }
+
+      // AI Pending Confirmations (Human-in-the-loop gate before DB mutation)
+      match /pending_confirmations/{taskId} {
+        allow read: if belongsToMedical(medicalId);
+        allow create: if hasPermission(medicalId, 'agents:write');
+        allow update: if hasPermission(medicalId, 'agents:approve')
+          && resource.data.status == 'PENDING'
+          && request.resource.data.status in ['CONFIRMED', 'REJECTED'];
+        allow delete: if false;
+      }
+
+      // Autonomous AI Agents & Execution Logs
+      match /ai_agents/{agentId} {
+        allow read: if belongsToMedical(medicalId);
+        allow create, update: if isOwner(medicalId);
+        allow delete: if isOwner(medicalId) && resource.data.isDynamic == true;
+
+        match /logs/{logId} {
+          allow read: if belongsToMedical(medicalId);
+          allow create: if hasPermission(medicalId, 'agents:write');
+          allow update, delete: if false;
+        }
+      }
+    }
+
+    // Deny everything else by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
