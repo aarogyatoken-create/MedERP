@@ -129,6 +129,23 @@ function normalizePhone(phone: string): string {
   return phone.replace(/\D/g, '');
 }
 
+function normalizeAllowedList(list: AllowedWhatsAppNumber[] | undefined): AllowedWhatsAppNumber[] {
+  if (!Array.isArray(list)) return [];
+  const byPhone = new Map<string, AllowedWhatsAppNumber>();
+  for (const item of list) {
+    if (!item?.phone) continue;
+    const phone = normalizePhone(item.phone);
+    if (!phone) continue;
+    byPhone.set(phone, {
+      ...item,
+      phone,
+      role: item.role === 'OWNER' ? 'OWNER' : 'STAFF',
+      active: item.active !== false,
+    });
+  }
+  return Array.from(byPhone.values());
+}
+
 function normalizeGstPercent(value: unknown): MedicineItem['gstPercent'] {
   const n = Number(value);
   if (n === 5 || n === 12 || n === 18) return n;
@@ -139,7 +156,14 @@ function loadDataset(medicalId: string): TenantDataset {
   try {
     const raw = localStorage.getItem(`${STORAGE_PREFIX}${medicalId}`);
     if (raw) {
-      return JSON.parse(raw) as TenantDataset;
+      const parsed = JSON.parse(raw) as TenantDataset;
+      return {
+        ...parsed,
+        tenant: {
+          ...parsed.tenant,
+          allowedWhatsAppNumbers: normalizeAllowedList(parsed.tenant?.allowedWhatsAppNumbers),
+        },
+      };
     }
   } catch {
     // Fallback to initial seed data
@@ -389,6 +413,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const toastTimersRef = useRef(new Map<string, number>());
   const skipNextMirrorRef = useRef(false);
   const lastSyncedTenantKeyRef = useRef('');
+  const pendingTenantWriteUntilRef = useRef(0);
   const datasetRef = useRef(dataset);
   datasetRef.current = dataset;
 
@@ -400,9 +425,11 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [dataset, medicalId]);
 
+  const normalizedAllowed = normalizeAllowedList(dataset.tenant.allowedWhatsAppNumbers);
+
   const tenantSyncPayload = {
     profile: dataset.tenant.profile,
-    allowedWhatsAppNumbers: dataset.tenant.allowedWhatsAppNumbers,
+    allowedWhatsAppNumbers: normalizedAllowed,
     whatsappConfig: {
       phoneNumberId: dataset.tenant.whatsappConfig?.phoneNumberId || '',
       wabaId: dataset.tenant.whatsappConfig?.wabaId || '',
@@ -410,6 +437,38 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     agentSettings: dataset.tenant.agentSettings,
   };
   const tenantSyncKey = JSON.stringify(tenantSyncPayload);
+
+  const syncTenantToFirestore = useCallback(
+    (nextTenant: MedicalTenant) => {
+      if (!isFirebaseConfigured || !db) return;
+      const cleanAllowed = normalizeAllowedList(nextTenant.allowedWhatsAppNumbers);
+      const payload = {
+        profile: nextTenant.profile,
+        allowedWhatsAppNumbers: cleanAllowed,
+        whatsappConfig: {
+          phoneNumberId: nextTenant.whatsappConfig?.phoneNumberId || '',
+          wabaId: nextTenant.whatsappConfig?.wabaId || '',
+        },
+        agentSettings: nextTenant.agentSettings,
+      };
+      lastSyncedTenantKeyRef.current = JSON.stringify(payload);
+      pendingTenantWriteUntilRef.current = Date.now() + 4000;
+      skipNextMirrorRef.current = true;
+
+      setDoc(
+        doc(db, 'medicals', medicalId),
+        {
+          medicalId,
+          ...payload,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      ).catch(() => {
+        // Fallback to localStorage if rules/auth block
+      });
+    },
+    [medicalId]
+  );
 
   useEffect(() => {
     if (!isFirebaseConfigured || !db) return;
@@ -422,6 +481,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (lastSyncedTenantKeyRef.current === tenantSyncKey) return;
     lastSyncedTenantKeyRef.current = tenantSyncKey;
+    pendingTenantWriteUntilRef.current = Date.now() + 4000;
 
     const rootRef = doc(db, 'medicals', medicalId);
     setDoc(
@@ -458,15 +518,21 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             profile?: MedicalTenant['profile'];
           };
 
+          const remoteAllowed = normalizeAllowedList(data.allowedWhatsAppNumbers);
           const incomingKey = JSON.stringify({
             profile: data.profile,
-            allowedWhatsAppNumbers: data.allowedWhatsAppNumbers,
+            allowedWhatsAppNumbers: remoteAllowed,
             whatsappConfig: {
               phoneNumberId: data.whatsappConfig?.phoneNumberId || '',
               wabaId: data.whatsappConfig?.wabaId || '',
             },
             agentSettings: data.agentSettings,
           });
+
+          if (Date.now() < pendingTenantWriteUntilRef.current) {
+            setFirestoreSynced(true);
+            return;
+          }
 
           if (incomingKey === lastSyncedTenantKeyRef.current) {
             setFirestoreSynced(true);
@@ -475,21 +541,25 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           skipNextMirrorRef.current = true;
           lastSyncedTenantKeyRef.current = incomingKey;
-          setDataset((prev) => ({
-            ...prev,
-            tenant: {
-              ...prev.tenant,
-              profile: data.profile
-                ? { ...prev.tenant.profile, ...data.profile }
-                : prev.tenant.profile,
-              allowedWhatsAppNumbers: Array.isArray(data.allowedWhatsAppNumbers)
-                ? data.allowedWhatsAppNumbers
-                : prev.tenant.allowedWhatsAppNumbers,
-              agentSettings: data.agentSettings
-                ? { ...prev.tenant.agentSettings, ...data.agentSettings }
-                : prev.tenant.agentSettings,
-            },
-          }));
+          setDataset((prev) => {
+            const localAllowed = normalizeAllowedList(prev.tenant.allowedWhatsAppNumbers);
+            const mergedAllowed =
+              remoteAllowed.length > 0 ? remoteAllowed : localAllowed;
+
+            return {
+              ...prev,
+              tenant: {
+                ...prev.tenant,
+                profile: data.profile
+                  ? { ...prev.tenant.profile, ...data.profile }
+                  : prev.tenant.profile,
+                allowedWhatsAppNumbers: mergedAllowed,
+                agentSettings: data.agentSettings
+                  ? { ...prev.tenant.agentSettings, ...data.agentSettings }
+                  : prev.tenant.agentSettings,
+              },
+            };
+          });
           setFirestoreSynced(true);
         },
         () => {
@@ -546,7 +616,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       pendingConfirmations: items,
     }));
 
-    // Live WhatsApp chats + messages subcollection sync
+    // Live WhatsApp chats (staff + patients) + messages subcollection sync
     unsubs.push(
       onSnapshot(
         collection(firestoreDb, 'medicals', medicalId, 'whatsapp_chats'),
@@ -555,7 +625,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           const activePhones = new Set<string>();
           const remoteChats: WhatsAppChat[] = snap.docs.map((d) => {
-            const raw = d.data() as Partial<WhatsAppChat>;
+            const raw = d.data() as Partial<WhatsAppChat> & { staffRole?: 'OWNER' | 'STAFF' | null };
             const phone = normalizePhone(raw.contactPhone || d.id);
             activePhones.add(phone);
 
@@ -585,20 +655,24 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               messageUnsubs.set(phone, unsubMsg);
             }
 
+            const isAllowedStaff = Boolean(raw.isAllowedStaff);
+            const isPatient =
+              typeof raw.isPatient === 'boolean' ? raw.isPatient : !isAllowedStaff;
+
             return {
               contactPhone: phone,
               contactName: raw.contactName || phone,
               lastMessage: raw.lastMessage || '',
               lastTimestamp: raw.lastTimestamp || new Date().toISOString(),
               unreadCount: Number(raw.unreadCount) || 0,
-              isPatient: Boolean(raw.isPatient ?? true),
-              isAllowedStaff: Boolean(raw.isAllowedStaff),
+              isPatient,
+              isAllowedStaff,
+              staffRole: raw.staffRole || (isAllowedStaff ? 'STAFF' : undefined),
               aiPaused: Boolean(raw.aiPaused),
               messages: [],
-            };
+            } as WhatsAppChat;
           });
 
-          // Clean up message listeners for removed chats
           for (const [phone, fn] of messageUnsubs.entries()) {
             if (!activePhones.has(phone)) {
               fn();
@@ -1351,7 +1425,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (c) => normalizePhone(c.contactPhone) === normalizedPhone
       );
       const isAllowed = current.tenant.allowedWhatsAppNumbers.some(
-        (n) => normalizePhone(n.phone) === normalizedPhone && n.active
+        (n) => normalizePhone(n.phone) === normalizedPhone && n.active !== false
       );
 
       const newMsg: ChatMessage = {
@@ -1454,7 +1528,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const now = new Date().toISOString();
     const taskId = `TASK-PUR-${String(Date.now()).slice(-3)}`;
     const current = datasetRef.current;
-    const allowedEntry = current.tenant.allowedWhatsAppNumbers.find((n) => n.active);
+    const allowedEntry = current.tenant.allowedWhatsAppNumbers.find((n) => n.active !== false);
     const staffChat = current.chats.find((c) => c.isAllowedStaff);
     const requesterPhone = normalizePhone(
       allowedEntry?.phone || staffChat?.contactPhone || ''
@@ -1600,48 +1674,101 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const updateTenant = useCallback((updater: (prev: MedicalTenant) => MedicalTenant) => {
-    setDataset((prev) => ({
-      ...prev,
-      tenant: updater(prev.tenant),
-    }));
+    setDataset((prev) => {
+      const nextTenant = updater(prev.tenant);
+      return {
+        ...prev,
+        tenant: {
+          ...nextTenant,
+          allowedWhatsAppNumbers: normalizeAllowedList(nextTenant.allowedWhatsAppNumbers),
+        },
+      };
+    });
   }, []);
 
   const addAllowedNumber = useCallback(
     (entry: AllowedWhatsAppNumber) => {
-      const normalizedEntry = { ...entry, phone: normalizePhone(entry.phone) };
-      setDataset((prev) => ({
-        ...prev,
-        tenant: {
+      const normalizedEntry: AllowedWhatsAppNumber = {
+        ...entry,
+        phone: normalizePhone(entry.phone),
+        role: entry.role === 'OWNER' ? 'OWNER' : 'STAFF',
+        active: entry.active !== false,
+      };
+      if (!normalizedEntry.phone) return;
+
+      setDataset((prev) => {
+        const nextAllowed = normalizeAllowedList([
+          ...prev.tenant.allowedWhatsAppNumbers.filter(
+            (n) => normalizePhone(n.phone) !== normalizedEntry.phone
+          ),
+          normalizedEntry,
+        ]);
+        const nextTenant: MedicalTenant = {
           ...prev.tenant,
-          allowedWhatsAppNumbers: [
-            ...prev.tenant.allowedWhatsAppNumbers.filter(
-              (n) => normalizePhone(n.phone) !== normalizedEntry.phone
-            ),
-            normalizedEntry,
-          ],
-        },
-      }));
+          allowedWhatsAppNumbers: nextAllowed,
+        };
+        syncTenantToFirestore(nextTenant);
+
+        const nextChats = prev.chats.map((c) =>
+          normalizePhone(c.contactPhone) === normalizedEntry.phone
+            ? {
+                ...c,
+                isAllowedStaff: true,
+                isPatient: false,
+                staffRole: normalizedEntry.role,
+              }
+            : c
+        );
+
+        return {
+          ...prev,
+          tenant: nextTenant,
+          chats: nextChats,
+        };
+      });
+
       pushToast({
         title: `Authorized +${normalizedEntry.phone}`,
         description: `${normalizedEntry.name} (${normalizedEntry.role})`,
         tone: 'success',
       });
     },
-    [pushToast]
+    [pushToast, syncTenantToFirestore]
   );
 
-  const removeAllowedNumber = useCallback((phone: string) => {
-    const target = normalizePhone(phone);
-    setDataset((prev) => ({
-      ...prev,
-      tenant: {
-        ...prev.tenant,
-        allowedWhatsAppNumbers: prev.tenant.allowedWhatsAppNumbers.filter(
+  const removeAllowedNumber = useCallback(
+    (phone: string) => {
+      const target = normalizePhone(phone);
+      setDataset((prev) => {
+        const nextAllowed = prev.tenant.allowedWhatsAppNumbers.filter(
           (n) => normalizePhone(n.phone) !== target
-        ),
-      },
-    }));
-  }, []);
+        );
+        const nextTenant: MedicalTenant = {
+          ...prev.tenant,
+          allowedWhatsAppNumbers: nextAllowed,
+        };
+        syncTenantToFirestore(nextTenant);
+
+        const nextChats = prev.chats.map((c) =>
+          normalizePhone(c.contactPhone) === target
+            ? {
+                ...c,
+                isAllowedStaff: false,
+                isPatient: true,
+                staffRole: undefined,
+              }
+            : c
+        );
+
+        return {
+          ...prev,
+          tenant: nextTenant,
+          chats: nextChats,
+        };
+      });
+    },
+    [syncTenantToFirestore]
+  );
 
   const resetDemoData = useCallback(() => {
     const fresh = createInitialDemoDataset(medicalId);
