@@ -10,6 +10,8 @@ import {
   collection,
   doc,
   onSnapshot,
+  orderBy,
+  query,
   setDoc,
 } from 'firebase/firestore';
 import samplePurchaseBillImg from '../assets/sample-purchase-bill.jpg';
@@ -123,6 +125,10 @@ interface ERPContextValue {
 
 const ERPContext = createContext<ERPContextValue | null>(null);
 
+function normalizePhone(phone: string): string {
+  return phone.replace(/\D/g, '');
+}
+
 function normalizeGstPercent(value: unknown): MedicineItem['gstPercent'] {
   const n = Number(value);
   if (n === 5 || n === 12 || n === 18) return n;
@@ -180,7 +186,7 @@ function buildSaleBillRecord(
     billNo: `INV-2027-${String(billSeq).padStart(4, '0')}`,
     type: 'SALE',
     patientName: input.patientName.trim() || 'Walk-in Patient',
-    patientPhone: input.patientPhone.replace(/\D/g, '') || '',
+    patientPhone: normalizePhone(input.patientPhone),
     doctorName: input.doctorName?.trim() || undefined,
     items: input.items,
     subtotal,
@@ -213,7 +219,7 @@ function applySaleBillToDataset(
   const existingIdx = nextLedgers.findIndex(
     (l) =>
       l.type === 'CUSTOMER' &&
-      ((bill.patientPhone && l.phone === bill.patientPhone) ||
+      ((bill.patientPhone && normalizePhone(l.phone) === bill.patientPhone) ||
         l.partyName.toLowerCase() === bill.patientName.toLowerCase())
   );
 
@@ -289,7 +295,9 @@ function applySaleBillToDataset(
       ],
     };
 
-    const chatIdx = prev.chats.findIndex((c) => c.contactPhone === bill.patientPhone);
+    const chatIdx = prev.chats.findIndex(
+      (c) => normalizePhone(c.contactPhone) === bill.patientPhone
+    );
     if (chatIdx >= 0) {
       nextChats = prev.chats.map((c, idx) =>
         idx === chatIdx
@@ -384,16 +392,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const datasetRef = useRef(dataset);
   datasetRef.current = dataset;
 
-  // Persist locally on every dataset change
   useEffect(() => {
     try {
       localStorage.setItem(`${STORAGE_PREFIX}${medicalId}`, JSON.stringify(dataset));
     } catch {
-      // Storage quota exceeded — ignore safely
+      // Storage quota exceeded
     }
   }, [dataset, medicalId]);
 
-  // Mirror ONLY tenant metadata changes to Firestore (prevents bill/inventory/snapshot loops)
   const tenantSyncPayload = {
     profile: dataset.tenant.profile,
     allowedWhatsAppNumbers: dataset.tenant.allowedWhatsAppNumbers,
@@ -432,7 +438,6 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tenantSyncKey, medicalId]);
 
-  // Subscribe to Firestore collections under medicals/{medicalId}/...
   useEffect(() => {
     if (!isFirebaseConfigured || !db) {
       setFirestoreSynced(false);
@@ -441,6 +446,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const firestoreDb = db;
     const unsubs: Array<() => void> = [];
+    const messageUnsubs = new Map<string, () => void>();
     const rootDocRef = doc(firestoreDb, 'medicals', medicalId);
 
     unsubs.push(
@@ -540,7 +546,95 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       pendingConfirmations: items,
     }));
 
+    // Live WhatsApp chats + messages subcollection sync
+    unsubs.push(
+      onSnapshot(
+        collection(firestoreDb, 'medicals', medicalId, 'whatsapp_chats'),
+        (snap) => {
+          if (snap.empty || snap.metadata.hasPendingWrites) return;
+
+          const activePhones = new Set<string>();
+          const remoteChats: WhatsAppChat[] = snap.docs.map((d) => {
+            const raw = d.data() as Partial<WhatsAppChat>;
+            const phone = normalizePhone(raw.contactPhone || d.id);
+            activePhones.add(phone);
+
+            if (!messageUnsubs.has(phone)) {
+              const msgQuery = query(
+                collection(firestoreDb, 'medicals', medicalId, 'whatsapp_chats', d.id, 'messages'),
+                orderBy('timestamp', 'asc')
+              );
+              const unsubMsg = onSnapshot(msgQuery, (msgSnap) => {
+                const msgs = msgSnap.docs.map(
+                  (m) => ({ ...(m.data() as Record<string, unknown>), id: m.id }) as unknown as ChatMessage
+                );
+                setDataset((prev) => ({
+                  ...prev,
+                  chats: prev.chats.map((c) => {
+                    if (normalizePhone(c.contactPhone) !== phone) return c;
+                    const byId = new Map<string, ChatMessage>();
+                    c.messages.forEach((m) => byId.set(m.id, m));
+                    msgs.forEach((m) => byId.set(m.id, m));
+                    const merged = Array.from(byId.values()).sort((a, b) =>
+                      a.timestamp.localeCompare(b.timestamp)
+                    );
+                    return { ...c, messages: merged };
+                  }),
+                }));
+              });
+              messageUnsubs.set(phone, unsubMsg);
+            }
+
+            return {
+              contactPhone: phone,
+              contactName: raw.contactName || phone,
+              lastMessage: raw.lastMessage || '',
+              lastTimestamp: raw.lastTimestamp || new Date().toISOString(),
+              unreadCount: Number(raw.unreadCount) || 0,
+              isPatient: Boolean(raw.isPatient ?? true),
+              isAllowedStaff: Boolean(raw.isAllowedStaff),
+              aiPaused: Boolean(raw.aiPaused),
+              messages: [],
+            };
+          });
+
+          // Clean up message listeners for removed chats
+          for (const [phone, fn] of messageUnsubs.entries()) {
+            if (!activePhones.has(phone)) {
+              fn();
+              messageUnsubs.delete(phone);
+            }
+          }
+
+          setDataset((prev) => {
+            const existingByPhone = new Map(
+              prev.chats.map((c) => [normalizePhone(c.contactPhone), c])
+            );
+            const mergedChats = remoteChats.map((rc) => {
+              const old = existingByPhone.get(normalizePhone(rc.contactPhone));
+              return {
+                ...rc,
+                messages: old?.messages?.length ? old.messages : rc.messages,
+              };
+            });
+            for (const old of prev.chats) {
+              if (!activePhones.has(normalizePhone(old.contactPhone))) {
+                mergedChats.push(old);
+              }
+            }
+            return { ...prev, chats: mergedChats };
+          });
+          setFirestoreSynced(true);
+        },
+        () => {
+          // Keep local fallback if rules block read before auth
+        }
+      )
+    );
+
     return () => {
+      messageUnsubs.forEach((fn) => fn());
+      messageUnsubs.clear();
       unsubs.forEach((fn) => fn());
     };
   }, [medicalId]);
@@ -778,7 +872,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             id: `led-${Date.now()}`,
             partyName: input.partyName.trim(),
             type: input.type,
-            phone: input.phone.replace(/\D/g, ''),
+            phone: normalizePhone(input.phone),
             gstin: input.gstin?.trim() || undefined,
             address: input.address?.trim() || undefined,
             balance: 0,
@@ -837,7 +931,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               id: supplierLedgerId,
               partyName: payload.supplierName,
               type: 'SUPPLIER',
-              phone: payload.supplierPhone || '',
+              phone: normalizePhone(payload.supplierPhone || ''),
               gstin: payload.supplierGstin,
               balance: payload.grandTotal,
               transactions: [tx],
@@ -879,7 +973,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             billNo: payload.invoiceNo,
             type: 'PURCHASE',
             patientName: payload.supplierName,
-            patientPhone: payload.supplierPhone || '',
+            patientPhone: normalizePhone(payload.supplierPhone || ''),
             items: payload.items.map((it) => ({
               medicineId: it.medicineId || it.name,
               name: it.name,
@@ -920,7 +1014,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           };
 
           const nextChats = prev.chats.map((c) =>
-            c.contactPhone === task.requestedByPhone
+            normalizePhone(c.contactPhone) === normalizePhone(task.requestedByPhone)
               ? {
                   ...c,
                   lastMessage: `✅ Purchase ${payload.invoiceNo} updated`,
@@ -1045,7 +1139,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               : p
           ),
           chats: prev.chats.map((c) =>
-            c.contactPhone === task.requestedByPhone
+            normalizePhone(c.contactPhone) === normalizePhone(task.requestedByPhone)
               ? {
                   ...c,
                   messages: [
@@ -1199,7 +1293,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ],
         };
 
-        const cIdx = nextChats.findIndex((c) => c.contactPhone === bill.patientPhone);
+        const cIdx = nextChats.findIndex(
+          (c) => normalizePhone(c.contactPhone) === normalizePhone(bill.patientPhone)
+        );
         if (cIdx >= 0) {
           nextChats[cIdx] = {
             ...nextChats[cIdx],
@@ -1209,7 +1305,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           };
         } else if (bill.patientPhone) {
           nextChats.unshift({
-            contactPhone: bill.patientPhone,
+            contactPhone: normalizePhone(bill.patientPhone),
             contactName: bill.patientName,
             lastMessage: '🔔 Refill reminder sent automatically',
             lastTimestamp: now,
@@ -1248,16 +1344,19 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const trimmed = text.trim();
       if (!trimmed) return;
       const now = new Date().toISOString();
+      const normalizedPhone = normalizePhone(contactPhone);
       const current = datasetRef.current;
 
-      const chat = current.chats.find((c) => c.contactPhone === contactPhone);
+      const chat = current.chats.find(
+        (c) => normalizePhone(c.contactPhone) === normalizedPhone
+      );
       const isAllowed = current.tenant.allowedWhatsAppNumbers.some(
-        (n) => n.phone === contactPhone && n.active
+        (n) => normalizePhone(n.phone) === normalizedPhone && n.active
       );
 
       const newMsg: ChatMessage = {
         id: `msg-${Date.now()}`,
-        sender: asInbound ? contactPhone : 'Store Operator',
+        sender: asInbound ? normalizedPhone : 'Store Operator',
         text: trimmed,
         mediaType: 'text',
         direction: asInbound ? 'inbound' : 'outbound',
@@ -1268,7 +1367,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setDataset((prev) => ({
         ...prev,
         chats: prev.chats.map((c) =>
-          c.contactPhone === contactPhone
+          normalizePhone(c.contactPhone) === normalizedPhone
             ? {
                 ...c,
                 lastMessage: trimmed,
@@ -1332,19 +1431,21 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const toggleChatAiPaused = useCallback((contactPhone: string) => {
+    const target = normalizePhone(contactPhone);
     setDataset((prev) => ({
       ...prev,
       chats: prev.chats.map((c) =>
-        c.contactPhone === contactPhone ? { ...c, aiPaused: !c.aiPaused } : c
+        normalizePhone(c.contactPhone) === target ? { ...c, aiPaused: !c.aiPaused } : c
       ),
     }));
   }, []);
 
   const markChatRead = useCallback((contactPhone: string) => {
+    const target = normalizePhone(contactPhone);
     setDataset((prev) => ({
       ...prev,
       chats: prev.chats.map((c) =>
-        c.contactPhone === contactPhone ? { ...c, unreadCount: 0 } : c
+        normalizePhone(c.contactPhone) === target ? { ...c, unreadCount: 0 } : c
       ),
     }));
   }, []);
@@ -1355,7 +1456,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const current = datasetRef.current;
     const allowedEntry = current.tenant.allowedWhatsAppNumbers.find((n) => n.active);
     const staffChat = current.chats.find((c) => c.isAllowedStaff);
-    const requesterPhone = allowedEntry?.phone || staffChat?.contactPhone || '';
+    const requesterPhone = normalizePhone(
+      allowedEntry?.phone || staffChat?.contactPhone || ''
+    );
     const requesterName =
       allowedEntry?.name ||
       staffChat?.contactName ||
@@ -1452,7 +1555,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...prev,
       pendingConfirmations: [task, ...prev.pendingConfirmations],
       chats: prev.chats.map((c) =>
-        c.contactPhone === requesterPhone
+        normalizePhone(c.contactPhone) === requesterPhone
           ? {
               ...c,
               lastMessage: `⏳ Confirm purchase ${payload.invoiceNo}`,
@@ -1505,19 +1608,22 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const addAllowedNumber = useCallback(
     (entry: AllowedWhatsAppNumber) => {
+      const normalizedEntry = { ...entry, phone: normalizePhone(entry.phone) };
       setDataset((prev) => ({
         ...prev,
         tenant: {
           ...prev.tenant,
           allowedWhatsAppNumbers: [
-            ...prev.tenant.allowedWhatsAppNumbers.filter((n) => n.phone !== entry.phone),
-            entry,
+            ...prev.tenant.allowedWhatsAppNumbers.filter(
+              (n) => normalizePhone(n.phone) !== normalizedEntry.phone
+            ),
+            normalizedEntry,
           ],
         },
       }));
       pushToast({
-        title: `Authorized +${entry.phone}`,
-        description: `${entry.name} (${entry.role})`,
+        title: `Authorized +${normalizedEntry.phone}`,
+        description: `${normalizedEntry.name} (${normalizedEntry.role})`,
         tone: 'success',
       });
     },
@@ -1525,12 +1631,13 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const removeAllowedNumber = useCallback((phone: string) => {
+    const target = normalizePhone(phone);
     setDataset((prev) => ({
       ...prev,
       tenant: {
         ...prev.tenant,
         allowedWhatsAppNumbers: prev.tenant.allowedWhatsAppNumbers.filter(
-          (n) => n.phone !== phone
+          (n) => normalizePhone(n.phone) !== target
         ),
       },
     }));
