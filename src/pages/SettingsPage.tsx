@@ -3,6 +3,8 @@ import {
   Check,
   CloudUpload,
   Copy,
+  Download,
+  FileText,
   KeyRound,
   Plus,
   Printer,
@@ -10,12 +12,41 @@ import {
   ShieldCheck,
   Store,
   Trash2,
+  Upload,
   Webhook,
 } from 'lucide-react';
 import { useERP } from '../context/ERPContext';
 import { isFirebaseConfigured } from '../lib/firebase';
 import { syncLocalDatasetToFirestore } from '../lib/syncLocalToFirestore';
 import type { PrinterType, StaffRole } from '../types/erp';
+
+interface InvoiceFormatConfig {
+  layoutPreset: PrinterType;
+  accentColor: string;
+  headerNote: string;
+  footerNote: string;
+  showGstSplit: boolean;
+  showHsn: boolean;
+  showBatch: boolean;
+  showExpiry: boolean;
+  showMrp: boolean;
+  showRefillNote: boolean;
+  referenceSampleName?: string;
+  customLogoDataUrl?: string;
+}
+
+const DEFAULT_INVOICE_FORMAT: InvoiceFormatConfig = {
+  layoutPreset: 'A4',
+  accentColor: '#0f766e',
+  headerNote: 'GST Tax Invoice • Schedule H / H1 Compliant',
+  footerNote: 'Goods once sold will not be taken back. Subject to local jurisdiction.',
+  showGstSplit: true,
+  showHsn: true,
+  showBatch: true,
+  showExpiry: true,
+  showMrp: true,
+  showRefillNote: true,
+};
 
 export const SettingsPage: React.FC = () => {
   const {
@@ -29,12 +60,23 @@ export const SettingsPage: React.FC = () => {
   } = useERP();
 
   const { tenant } = dataset;
+  const rawFormat = (tenant as unknown as { invoiceTemplate?: Partial<InvoiceFormatConfig> })
+    .invoiceTemplate;
+  const invoiceFormat: InvoiceFormatConfig = {
+    ...DEFAULT_INVOICE_FORMAT,
+    ...rawFormat,
+    layoutPreset: rawFormat?.layoutPreset || tenant.profile.printerType,
+  };
+
   const [newPhone, setNewPhone] = useState('');
   const [newName, setNewName] = useState('');
   const [newRole, setNewRole] = useState<StaffRole>('STAFF');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [syncingToCloud, setSyncingToCloud] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+  const jsonInputRef = useRef<HTMLInputElement | null>(null);
+  const sampleInputRef = useRef<HTMLInputElement | null>(null);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     return () => {
@@ -43,6 +85,27 @@ export const SettingsPage: React.FC = () => {
       }
     };
   }, []);
+
+  const updateInvoiceFormat = (updater: (prev: InvoiceFormatConfig) => InvoiceFormatConfig) => {
+    updateTenant((prev) => {
+      const current = {
+        ...DEFAULT_INVOICE_FORMAT,
+        ...((prev as unknown as { invoiceTemplate?: Partial<InvoiceFormatConfig> })
+          .invoiceTemplate || {}),
+        layoutPreset: prev.profile.printerType,
+      };
+      const next = updater(current);
+      return {
+        ...prev,
+        profile: {
+          ...prev.profile,
+          printerType: next.layoutPreset,
+          logoUrl: next.customLogoDataUrl ?? prev.profile.logoUrl,
+        },
+        invoiceTemplate: next,
+      } as typeof prev;
+    });
+  };
 
   const handleCopy = async (val: string, key: string) => {
     try {
@@ -96,6 +159,81 @@ export const SettingsPage: React.FC = () => {
     } finally {
       setSyncingToCloud(false);
     }
+  };
+
+  const handleExportFormatJson = () => {
+    const blob = new Blob([JSON.stringify(invoiceFormat, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${medicalId}-invoice-format.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    pushToast({ title: 'Exported invoice format JSON', tone: 'info' });
+  };
+
+  const handleUploadFormatJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Partial<InvoiceFormatConfig>;
+      updateInvoiceFormat((prev) => ({
+        ...prev,
+        ...parsed,
+        layoutPreset:
+          parsed.layoutPreset === '80mm_thermal' || parsed.layoutPreset === 'A4'
+            ? parsed.layoutPreset
+            : prev.layoutPreset,
+      }));
+      pushToast({
+        title: 'Custom invoice format applied',
+        description: file.name,
+        tone: 'success',
+      });
+    } catch {
+      pushToast({
+        title: 'Invalid JSON format',
+        description: 'Please upload a valid invoice format JSON file',
+        tone: 'error',
+      });
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleReferenceSampleUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    updateInvoiceFormat((prev) => ({
+      ...prev,
+      referenceSampleName: file.name,
+    }));
+    pushToast({
+      title: 'Reference bill attached',
+      description: `${file.name} saved as layout guide`,
+      tone: 'success',
+    });
+    e.target.value = '';
+  };
+
+  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        updateInvoiceFormat((prev) => ({
+          ...prev,
+          customLogoDataUrl: reader.result as string,
+        }));
+        pushToast({ title: 'Store logo updated', tone: 'success' });
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
   };
 
   const handleAddStaff = (e: React.FormEvent) => {
@@ -260,14 +398,11 @@ export const SettingsPage: React.FC = () => {
                     key={type}
                     type="button"
                     onClick={() => {
-                      updateTenant((prev) => ({
-                        ...prev,
-                        profile: { ...prev.profile, printerType: type },
-                      }));
+                      updateInvoiceFormat((prev) => ({ ...prev, layoutPreset: type }));
                       pushToast({ title: `Default printer set to ${title}`, tone: 'info' });
                     }}
                     className={`rounded-xl border p-3 text-left transition ${
-                      tenant.profile.printerType === type
+                      invoiceFormat.layoutPreset === type
                         ? 'border-teal-600 bg-teal-50 ring-1 ring-teal-500/30'
                         : 'border-slate-200 hover:bg-slate-50'
                     }`}
@@ -386,6 +521,240 @@ export const SettingsPage: React.FC = () => {
           </div>
         </section>
       </div>
+
+      {/* Custom Bill Format Upload & Preview */}
+      <section className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div className="flex items-center gap-2">
+            <FileText className="h-4 w-4 text-teal-600" />
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">
+                Bill PDF Format Studio & Upload
+              </h2>
+              <p className="text-xs text-slate-500">
+                Upload a custom format JSON, attach a sample bill/PDF as reference, and preview PDF columns.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={jsonInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={handleUploadFormatJson}
+              className="hidden"
+            />
+            <input
+              ref={sampleInputRef}
+              type="file"
+              accept="image/*,.pdf"
+              onChange={handleReferenceSampleUpload}
+              className="hidden"
+            />
+            <input
+              ref={logoInputRef}
+              type="file"
+              accept="image/*"
+              onChange={handleLogoUpload}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => jsonInputRef.current?.click()}
+              className="flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Upload Format JSON
+            </button>
+            <button
+              type="button"
+              onClick={handleExportFormatJson}
+              className="flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export JSON
+            </button>
+            <button
+              type="button"
+              onClick={() => sampleInputRef.current?.click()}
+              className="flex items-center gap-1.5 rounded-xl border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-100"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Attach Sample Bill
+            </button>
+            <button
+              type="button"
+              onClick={() => logoInputRef.current?.click()}
+              className="flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Logo
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2 text-xs">
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block font-semibold text-slate-600">Accent Color</label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    value={invoiceFormat.accentColor}
+                    onChange={(e) =>
+                      updateInvoiceFormat((prev) => ({ ...prev, accentColor: e.target.value }))
+                    }
+                    className="h-9 w-12 cursor-pointer rounded border border-slate-200"
+                  />
+                  <span className="font-mono text-slate-600">{invoiceFormat.accentColor}</span>
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block font-semibold text-slate-600">Reference Sample</label>
+                <div className="truncate rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-[11px] text-slate-600">
+                  {invoiceFormat.referenceSampleName || 'None uploaded'}
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block font-semibold text-slate-600">Header Note</label>
+              <input
+                value={invoiceFormat.headerNote}
+                onChange={(e) =>
+                  updateInvoiceFormat((prev) => ({ ...prev, headerNote: e.target.value }))
+                }
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-teal-500"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block font-semibold text-slate-600">Footer Note</label>
+              <input
+                value={invoiceFormat.footerNote}
+                onChange={(e) =>
+                  updateInvoiceFormat((prev) => ({ ...prev, footerNote: e.target.value }))
+                }
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-teal-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              {(
+                [
+                  ['showGstSplit', 'CGST / SGST Split'],
+                  ['showHsn', 'HSN Code Column'],
+                  ['showBatch', 'Batch No Column'],
+                  ['showExpiry', 'Expiry Date Column'],
+                  ['showMrp', 'MRP Column'],
+                  ['showRefillNote', 'Refill Reminder Box'],
+                ] as Array<[keyof InvoiceFormatConfig, string]>
+              ).map(([key, label]) => (
+                <label
+                  key={key}
+                  className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(invoiceFormat[key])}
+                    onChange={(e) =>
+                      updateInvoiceFormat((prev) => ({ ...prev, [key]: e.target.checked }))
+                    }
+                    className="rounded border-slate-300 text-teal-600"
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {/* Live PDF Preview */}
+          <div
+            className={`rounded-2xl border border-slate-200 bg-slate-50 p-4 ${
+              invoiceFormat.layoutPreset === '80mm_thermal' ? 'mx-auto w-full max-w-[300px]' : ''
+            }`}
+          >
+            <div
+              className="border-b pb-2.5"
+              style={{ borderColor: invoiceFormat.accentColor }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  {invoiceFormat.customLogoDataUrl && (
+                    <img
+                      src={invoiceFormat.customLogoDataUrl}
+                      alt="Logo"
+                      className="h-7 w-7 rounded object-contain"
+                    />
+                  )}
+                  <div
+                    className="text-sm font-bold"
+                    style={{ color: invoiceFormat.accentColor }}
+                  >
+                    {tenant.profile.storeName}
+                  </div>
+                </div>
+                <span className="rounded bg-white px-2 py-0.5 font-mono text-[10px] text-slate-600 ring-1 ring-slate-200">
+                  {invoiceFormat.layoutPreset}
+                </span>
+              </div>
+              <div className="mt-1 text-[10px] text-slate-500">{invoiceFormat.headerNote}</div>
+              <div className="mt-0.5 font-mono text-[10px] text-slate-500">
+                GSTIN: {tenant.profile.gstin} • DL: {tenant.profile.drugLicenseNo}
+              </div>
+            </div>
+
+            <div className="mt-2.5 flex justify-between text-[10px] text-slate-600">
+              <span>Bill: <strong>INV-2027-0105</strong></span>
+              <span>Patient: <strong>Rakesh Rajak</strong></span>
+            </div>
+
+            <div className="mt-2 overflow-x-auto rounded-lg border border-slate-200 bg-white">
+              <table className="w-full text-left text-[10px]">
+                <thead className="bg-slate-100 text-slate-700">
+                  <tr>
+                    <th className="px-2 py-1.5">Item</th>
+                    {invoiceFormat.showBatch && <th className="px-2 py-1.5">Batch</th>}
+                    {invoiceFormat.showExpiry && <th className="px-2 py-1.5">Exp</th>}
+                    {invoiceFormat.showHsn && <th className="px-2 py-1.5">HSN</th>}
+                    <th className="px-2 py-1.5">Qty</th>
+                    {invoiceFormat.showMrp && <th className="px-2 py-1.5">MRP</th>}
+                    <th className="px-2 py-1.5 text-right">Amt</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="border-t border-slate-100">
+                    <td className="px-2 py-1.5 font-medium">Dolo 650 mg Tab</td>
+                    {invoiceFormat.showBatch && <td className="px-2 py-1.5 font-mono">DL24018</td>}
+                    {invoiceFormat.showExpiry && <td className="px-2 py-1.5">09/27</td>}
+                    {invoiceFormat.showHsn && <td className="px-2 py-1.5 font-mono">3004</td>}
+                    <td className="px-2 py-1.5">5</td>
+                    {invoiceFormat.showMrp && <td className="px-2 py-1.5">30.50</td>}
+                    <td className="px-2 py-1.5 text-right font-semibold">₹140.00</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div className="mt-2.5 flex items-center justify-between text-[10px] text-slate-600">
+              <span>
+                {invoiceFormat.showGstSplit ? 'CGST 6% + SGST 6% included' : 'GST included'}
+              </span>
+              <span className="text-xs font-bold text-slate-900">Total: ₹156.80</span>
+            </div>
+
+            {invoiceFormat.showRefillNote && (
+              <div className="mt-2 rounded-lg bg-teal-50 px-2.5 py-1.5 text-[10px] text-teal-900">
+                Refill reminder scheduled automatically for chronic courses.
+              </div>
+            )}
+
+            <div className="mt-2.5 border-t border-slate-200 pt-2 text-[10px] text-slate-500">
+              {invoiceFormat.footerNote}
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Allowed WhatsApp Numbers RBAC Manager */}
       <section className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-xs">
