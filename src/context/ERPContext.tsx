@@ -275,8 +275,9 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (billId: string, format?: 'A4' | '80mm_thermal') => {
       const bill = datasetRef.current.bills.find((b) => b.id === billId);
       if (!bill) return;
-      const profile = datasetRef.current.tenant.profile;
-      downloadInvoicePdf(bill, profile, format || profile.printerType);
+      const tenant = datasetRef.current.tenant;
+      const profile = tenant.profile;
+      downloadInvoicePdf(bill, profile, format || profile.printerType, tenant.invoiceTemplate);
       pushToast({
         title: `Downloaded ${bill.billNo}.pdf`,
         description: `Format: ${format || profile.printerType}`,
@@ -290,7 +291,8 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (billId: string, format?: 'A4' | '80mm_thermal') => {
       const bill = datasetRef.current.bills.find((b) => b.id === billId);
       if (!bill) return;
-      const profile = datasetRef.current.tenant.profile;
+      const tenant = datasetRef.current.tenant;
+      const profile = tenant.profile;
       const chosenFormat = format || profile.printerType;
       const job: PrintQueueJob = {
         id: `pj-${Date.now()}`,
@@ -312,7 +314,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           bill.id
         ),
       }));
-      downloadInvoicePdf(bill, profile, chosenFormat);
+      downloadInvoicePdf(bill, profile, chosenFormat, tenant.invoiceTemplate);
       pushToast({
         title: `Sent ${bill.billNo} to Print Queue`,
         description: `${chosenFormat === '80mm_thermal' ? '80mm Thermal' : 'A4 GST'} PDF generated & ready to print`,
