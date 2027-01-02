@@ -72,6 +72,30 @@ interface ParsedBillDraft {
   }>;
 }
 
+interface DraftLineItem {
+  medicineId: string;
+  name: string;
+  qty: number;
+  sellingRate: number;
+  gstPercent: number;
+  isChronic?: boolean;
+  courseDays?: number | null;
+}
+
+interface StoredBillDraftPayload {
+  patientName?: string;
+  patientPhone?: string;
+  doctorName?: string | null;
+  paymentMode?: 'CASH' | 'UPI' | 'CARD' | 'CREDIT';
+  refillCourseLabel?: string | null;
+  items?: DraftLineItem[];
+  subtotal?: number;
+  gstTotal?: number;
+  grandTotal?: number;
+  rawTranscript?: string;
+  pdfPreviewUrl?: string;
+}
+
 const GRAPH_VERSION = process.env.WHATSAPP_CLOUD_API_VERSION || 'v21.0';
 const VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || 'medagent_sai_verify_2027';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
@@ -574,12 +598,13 @@ async function createPendingBillDraft(params: {
       `Extract pharmacy sale bill JSON from text: "${params.transcriptOrText}". Schema: { "patientName": string, "patientPhone": string, "doctorName"?: string, "paymentMode": "CASH"|"UPI"|"CARD"|"CREDIT", "refillCourseLabel"?: string, "items": [{ "name": string, "qty": number, "isChronic"?: boolean, "courseDays"?: number }] }`
     )) as ParsedBillDraft | null) || parseBillDraftFallback(params.transcriptOrText);
 
-  const matchedItems = (extracted?.items || []).map((rawItem) => {
+  const matchedItems: DraftLineItem[] = (extracted?.items || []).map((rawItem) => {
     const targetName = String(rawItem.name || '').toLowerCase();
+    const firstToken = targetName.split(/\s+/)[0] || '';
     const hit = inventory.find((m) =>
       String(m.name || '')
         .toLowerCase()
-        .includes(targetName.split(' ')[0] || '')
+        .includes(firstToken)
     );
     const courseDays = Number(rawItem.courseDays || hit?.defaultCourseDays || 0);
     return stripUndefined({
@@ -601,7 +626,7 @@ async function createPendingBillDraft(params: {
   const grandTotal = Number((subtotal + gstTotal).toFixed(2));
 
   const taskId = `TASK-BILL-${Date.now().toString().slice(-6)}`;
-  const parsedPayload = stripUndefined({
+  const parsedPayload: StoredBillDraftPayload = stripUndefined({
     patientName: extracted?.patientName || 'Walk-in Patient',
     patientPhone: normalizePhone(extracted?.patientPhone || ''),
     doctorName: extracted?.doctorName ?? null,
@@ -641,7 +666,7 @@ async function createPendingBillDraft(params: {
     ? matchedItems
         .map(
           (it, idx) =>
-            `${idx + 1}. ${it.name} × ${it.qty}${it.sellingRate ? ` (₹${(it.sellingRate * it.qty).toFixed(2)})` : ''}`
+            `${idx + 1}. ${it.name} × ${it.qty} — Taxable ₹${(it.sellingRate * it.qty).toFixed(2)} (${it.gstPercent}% GST)`
         )
         .join('\n')
     : params.transcriptOrText;
@@ -649,9 +674,10 @@ async function createPendingBillDraft(params: {
   const replyText = [
     `🧾 *Bill Draft Ready (${taskId})*`,
     `Patient: *${parsedPayload.patientName}*${parsedPayload.patientPhone ? ` (${parsedPayload.patientPhone})` : ''}`,
-    `Mode: ${parsedPayload.paymentMode} | Est. Total: ₹${grandTotal.toFixed(2)}`,
+    `Mode: ${parsedPayload.paymentMode} | Subtotal: ₹${Number(parsedPayload.subtotal || 0).toFixed(2)} | GST: ₹${Number(parsedPayload.gstTotal || 0).toFixed(2)}`,
+    `Est. Total (incl. GST): *₹${grandTotal.toFixed(2)}*`,
     linesText,
-    `PDF / Print Preview: ${parsedPayload.pdfPreviewUrl}`,
+    `Draft Preview: ${parsedPayload.pdfPreviewUrl}`,
   ].join('\n');
 
   const sent = await sendInteractiveOrTextReply({
@@ -677,6 +703,224 @@ async function createPendingBillDraft(params: {
     isAiGenerated: true,
     agentName: 'BillingAgent',
   });
+}
+
+async function commitConfirmedBillTask(params: {
+  medicalId: string;
+  taskId: string;
+  actorPhone: string;
+  phoneNumberId?: string;
+  accessToken?: string;
+}) {
+  const db = getAdminDb();
+  const medicalRef = db.collection('medicals').doc(params.medicalId);
+  const taskRef = medicalRef.collection('pending_confirmations').doc(params.taskId);
+
+  const result = await db.runTransaction(async (tx) => {
+    const taskSnap = await tx.get(taskRef);
+    if (!taskSnap.exists) {
+      return { outcome: 'NOT_FOUND' as const };
+    }
+
+    const taskData = taskSnap.data() as {
+      status?: string;
+      actionType?: string;
+      parsedPayload?: StoredBillDraftPayload;
+      confirmedBillId?: string;
+      confirmedBillNo?: string;
+    };
+
+    if (taskData.status === 'CONFIRMED') {
+      return {
+        outcome: 'ALREADY_CONFIRMED' as const,
+        billId: taskData.confirmedBillId,
+        billNo: taskData.confirmedBillNo,
+      };
+    }
+
+    if (taskData.status === 'REJECTED') {
+      return { outcome: 'ALREADY_REJECTED' as const };
+    }
+
+    const now = new Date().toISOString();
+    if (taskData.actionType !== 'BILL_CREATE') {
+      tx.set(
+        taskRef,
+        {
+          status: 'CONFIRMED',
+          resolvedBy: params.actorPhone,
+          resolvedAt: now,
+        },
+        { merge: true }
+      );
+      return { outcome: 'NON_BILL_CONFIRMED' as const };
+    }
+
+    const payload = taskData.parsedPayload || {};
+    const draftItems = payload.items || [];
+    const invSnap = await tx.get(medicalRef.collection('inventory'));
+    const invDocs = invSnap.docs.map((d) => ({
+      ref: d.ref,
+      id: d.id,
+      data: d.data() as Record<string, unknown>,
+    }));
+
+    const billsSnap = await tx.get(medicalRef.collection('bills'));
+    const year = new Date().getUTCFullYear();
+    let maxSeq = 100;
+    for (const bDoc of billsSnap.docs) {
+      const bNo = String((bDoc.data() as { billNo?: string })?.billNo || '');
+      const match = bNo.match(/^INV-\d{4}-(\d+)$/);
+      if (match) {
+        maxSeq = Math.max(maxSeq, Number(match[1]) || 0);
+      }
+    }
+    const billNo = `INV-${year}-${String(maxSeq + 1).padStart(4, '0')}`;
+    const billId = `bill-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+    const lineItems = draftItems.map((it) => {
+      const token = String(it.name || '').toLowerCase().split(/\s+/)[0] || '';
+      const invMatch =
+        invDocs.find((d) => d.id === it.medicineId) ||
+        invDocs.find((d) =>
+          String(d.data.name || '')
+            .toLowerCase()
+            .includes(token)
+        );
+
+      const qty = Math.max(1, Number(it.qty) || 1);
+      const rate = Number(
+        invMatch?.data.sellingRate ?? it.sellingRate ?? invMatch?.data.mrp ?? 0
+      );
+      const gstPercent = Number(invMatch?.data.gstPercent ?? it.gstPercent ?? 0);
+      const amount = Number((rate * qty).toFixed(2));
+      const gstAmount = Number(((amount * gstPercent) / 100).toFixed(2));
+
+      if (invMatch) {
+        const currentQty = Number(invMatch.data.stockQty ?? 0);
+        tx.update(invMatch.ref, {
+          stockQty: Math.max(0, currentQty - qty),
+          updatedAt: now,
+        });
+      }
+
+      return stripUndefined({
+        medicineId: invMatch ? invMatch.id : it.medicineId,
+        name: invMatch ? String(invMatch.data.name || it.name) : it.name,
+        batchNo: invMatch ? String(invMatch.data.batchNo || 'BATCH-01') : 'BATCH-01',
+        expiry: invMatch ? String(invMatch.data.expiryDate || '2028-12-31') : '2028-12-31',
+        hsnCode: invMatch ? String(invMatch.data.hsnCode || '30049099') : '30049099',
+        qty,
+        mrp: Number(invMatch?.data.mrp ?? rate),
+        rate,
+        gstPercent,
+        amount,
+        gstAmount,
+        isChronic: Boolean(it.isChronic ?? invMatch?.data.isChronic),
+        courseDays: it.courseDays ?? null,
+      });
+    });
+
+    const subtotal = Number(
+      lineItems.reduce((sum, item) => sum + Number(item.amount || 0), 0).toFixed(2)
+    );
+    const gstTotal = Number(
+      lineItems.reduce((sum, item) => sum + Number(item.gstAmount || 0), 0).toFixed(2)
+    );
+    const grandTotal = Number((subtotal + gstTotal).toFixed(2));
+    const paymentMode = payload.paymentMode || 'CASH';
+    const patientName = payload.patientName || 'Walk-in Patient';
+    const patientPhone = normalizePhone(payload.patientPhone || '');
+
+    const billDoc = stripUndefined({
+      id: billId,
+      billNo,
+      type: 'SALE',
+      patientName,
+      patientPhone,
+      doctorName: payload.doctorName ?? null,
+      items: lineItems,
+      subtotal,
+      gstTotal,
+      grandTotal,
+      paymentMode,
+      refillCourseLabel: payload.refillCourseLabel ?? null,
+      createdByAgent: 'WhatsAppAgent',
+      sourceTaskId: params.taskId,
+      createdAt: now,
+    });
+
+    tx.set(medicalRef.collection('bills').doc(billId), billDoc);
+
+    if (paymentMode === 'CREDIT' && patientPhone) {
+      const ledgerRef = medicalRef.collection('ledgers').doc(`cust-${patientPhone}`);
+      tx.set(
+        ledgerRef,
+        {
+          id: `cust-${patientPhone}`,
+          partyName: patientName,
+          type: 'CUSTOMER',
+          phone: patientPhone,
+          balance: FieldValue.increment(grandTotal),
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+    }
+
+    tx.set(
+      taskRef,
+      {
+        status: 'CONFIRMED',
+        resolvedBy: params.actorPhone,
+        resolvedAt: now,
+        confirmedBillId: billId,
+        confirmedBillNo: billNo,
+      },
+      { merge: true }
+    );
+
+    return {
+      outcome: 'CREATED' as const,
+      billId,
+      billNo,
+      patientName,
+      grandTotal,
+      paymentMode,
+      itemCount: lineItems.length,
+    };
+  });
+
+  if (result.outcome === 'CREATED' && params.phoneNumberId && params.accessToken) {
+    const confirmText = [
+      `✅ *Invoice Generated: ${result.billNo}*`,
+      `Patient: *${result.patientName}*`,
+      `Items: ${result.itemCount} | Mode: ${result.paymentMode}`,
+      `Grand Total: *₹${result.grandTotal.toFixed(2)}*`,
+      `Inventory stock deducted & saved in Recent Bills.`,
+    ].join('\n');
+
+    const sent = await sendWhatsAppMessage({
+      phoneNumberId: params.phoneNumberId,
+      accessToken: params.accessToken,
+      to: params.actorPhone,
+      payload: { type: 'text', text: { body: confirmText } },
+    });
+
+    await saveChatMessage({
+      medicalId: params.medicalId,
+      contactPhone: params.actorPhone,
+      isAllowedStaff: true,
+      staffRole: 'STAFF',
+      messageId: sent.messages?.[0]?.id || `out-bill-${Date.now()}`,
+      sender: 'BillingAgent',
+      text: confirmText,
+      direction: 'outbound',
+      status: 'sent',
+      isAiGenerated: true,
+      agentName: 'BillingAgent',
+    });
+  }
 }
 
 async function runPurchaseBillOcrWorkflow(args: {
@@ -889,7 +1133,15 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
               if (msg.type === 'interactive' && msg.interactive?.button_reply && isAllowedStaff) {
                 const replyId = msg.interactive.button_reply.id;
                 const [action, taskId] = replyId.split(':');
-                if (taskId && (action === 'CONFIRM_TASK' || action === 'REJECT_TASK')) {
+                if (taskId && action === 'CONFIRM_TASK') {
+                  await commitConfirmedBillTask({
+                    medicalId,
+                    taskId,
+                    actorPhone: senderPhone,
+                    phoneNumberId,
+                    accessToken,
+                  });
+                } else if (taskId && action === 'REJECT_TASK') {
                   await db
                     .collection('medicals')
                     .doc(medicalId)
@@ -897,7 +1149,7 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
                     .doc(taskId)
                     .set(
                       {
-                        status: action === 'CONFIRM_TASK' ? 'CONFIRMED' : 'REJECTED',
+                        status: 'REJECTED',
                         resolvedBy: senderPhone,
                         resolvedAt: new Date().toISOString(),
                       },
