@@ -30,7 +30,7 @@ import {
   REF_TODAY,
 } from '../services/agentOrchestrator';
 import { downloadInvoicePdf } from '../services/pdfGenerator';
-import { db, isFirebaseConfigured } from './../lib/firebase';
+import { db, isFirebaseConfigured } from '../lib/firebase';
 import type {
   AgentStatus,
   AllowedWhatsAppNumber,
@@ -195,7 +195,11 @@ function buildSaleBillRecord(
   };
 }
 
-function applySaleBillToDataset(prev: TenantDataset, bill: BillRecord, sendToWhatsApp: boolean): TenantDataset {
+function applySaleBillToDataset(
+  prev: TenantDataset,
+  bill: BillRecord,
+  sendToWhatsApp: boolean
+): TenantDataset {
   const nextInventory = prev.inventory.map((med) => {
     const line = bill.items.find((i) => i.medicineId === med.id);
     if (!line) return med;
@@ -375,39 +379,58 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
 
   const toastTimersRef = useRef(new Map<string, number>());
-  const isHydratingRef = useRef(false);
+  const skipNextMirrorRef = useRef(false);
+  const lastSyncedTenantKeyRef = useRef('');
   const datasetRef = useRef(dataset);
   datasetRef.current = dataset;
 
-  // Persist locally & mirror non-secret root tenant metadata when Firebase is configured
+  // Persist locally on every dataset change
   useEffect(() => {
     try {
       localStorage.setItem(`${STORAGE_PREFIX}${medicalId}`, JSON.stringify(dataset));
     } catch {
       // Storage quota exceeded — ignore safely
     }
+  }, [dataset, medicalId]);
 
-    if (!isFirebaseConfigured || !db || isHydratingRef.current) return;
+  // Mirror ONLY tenant metadata changes to Firestore (prevents bill/inventory/snapshot loops)
+  const tenantSyncPayload = {
+    profile: dataset.tenant.profile,
+    allowedWhatsAppNumbers: dataset.tenant.allowedWhatsAppNumbers,
+    whatsappConfig: {
+      phoneNumberId: dataset.tenant.whatsappConfig?.phoneNumberId || '',
+      wabaId: dataset.tenant.whatsappConfig?.wabaId || '',
+    },
+    agentSettings: dataset.tenant.agentSettings,
+  };
+  const tenantSyncKey = JSON.stringify(tenantSyncPayload);
+
+  useEffect(() => {
+    if (!isFirebaseConfigured || !db) return;
+
+    if (skipNextMirrorRef.current) {
+      skipNextMirrorRef.current = false;
+      lastSyncedTenantKeyRef.current = tenantSyncKey;
+      return;
+    }
+
+    if (lastSyncedTenantKeyRef.current === tenantSyncKey) return;
+    lastSyncedTenantKeyRef.current = tenantSyncKey;
 
     const rootRef = doc(db, 'medicals', medicalId);
     setDoc(
       rootRef,
       {
         medicalId,
-        profile: dataset.tenant.profile,
-        allowedWhatsAppNumbers: dataset.tenant.allowedWhatsAppNumbers,
-        whatsappConfig: {
-          phoneNumberId: dataset.tenant.whatsappConfig?.phoneNumberId || '',
-          wabaId: dataset.tenant.whatsappConfig?.wabaId || '',
-        },
-        agentSettings: dataset.tenant.agentSettings,
+        ...tenantSyncPayload,
         updatedAt: new Date().toISOString(),
       },
       { merge: true }
     ).catch(() => {
       // Rules/auth may block unauthenticated client writes until signed in
     });
-  }, [dataset, medicalId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tenantSyncKey, medicalId]);
 
   // Subscribe to Firestore collections under medicals/{medicalId}/...
   useEffect(() => {
@@ -424,11 +447,28 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       onSnapshot(
         rootDocRef,
         (snap) => {
-          if (!snap.exists()) return;
+          if (!snap.exists() || snap.metadata.hasPendingWrites) return;
           const data = snap.data() as Partial<MedicalTenant> & {
             profile?: MedicalTenant['profile'];
           };
-          isHydratingRef.current = true;
+
+          const incomingKey = JSON.stringify({
+            profile: data.profile,
+            allowedWhatsAppNumbers: data.allowedWhatsAppNumbers,
+            whatsappConfig: {
+              phoneNumberId: data.whatsappConfig?.phoneNumberId || '',
+              wabaId: data.whatsappConfig?.wabaId || '',
+            },
+            agentSettings: data.agentSettings,
+          });
+
+          if (incomingKey === lastSyncedTenantKeyRef.current) {
+            setFirestoreSynced(true);
+            return;
+          }
+
+          skipNextMirrorRef.current = true;
+          lastSyncedTenantKeyRef.current = incomingKey;
           setDataset((prev) => ({
             ...prev,
             tenant: {
@@ -445,9 +485,6 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             },
           }));
           setFirestoreSynced(true);
-          queueMicrotask(() => {
-            isHydratingRef.current = false;
-          });
         },
         () => {
           setFirestoreSynced(false);
@@ -463,16 +500,12 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         onSnapshot(
           collection(firestoreDb, 'medicals', medicalId, subPath),
           (snap) => {
-            if (snap.empty) return;
+            if (snap.empty || snap.metadata.hasPendingWrites) return;
             const items = snap.docs.map(
               (d) => ({ ...(d.data() as Record<string, unknown>), id: d.id }) as unknown as T
             );
-            isHydratingRef.current = true;
             setDataset((prev) => apply(prev, items));
             setFirestoreSynced(true);
-            queueMicrotask(() => {
-              isHydratingRef.current = false;
-            });
           },
           () => {
             // Keep local fallback if rules block read before auth
@@ -1046,23 +1079,20 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [appendAgentLog, pushToast]
   );
 
-  const toggleAgentStatus = useCallback(
-    (agentId: string) => {
-      setDataset((prev) => ({
-        ...prev,
-        agents: prev.agents.map((ag) => {
-          if (ag.id !== agentId) return ag;
-          const nextStatus: AgentStatus = ag.status === 'ACTIVE' ? 'IDLE' : 'ACTIVE';
-          return {
-            ...ag,
-            status: nextStatus,
-            logs: [makeLog('INFO', `Agent status switched to ${nextStatus}.`), ...ag.logs],
-          };
-        }),
-      }));
-    },
-    []
-  );
+  const toggleAgentStatus = useCallback((agentId: string) => {
+    setDataset((prev) => ({
+      ...prev,
+      agents: prev.agents.map((ag) => {
+        if (ag.id !== agentId) return ag;
+        const nextStatus: AgentStatus = ag.status === 'ACTIVE' ? 'IDLE' : 'ACTIVE';
+        return {
+          ...ag,
+          status: nextStatus,
+          logs: [makeLog('INFO', `Agent status switched to ${nextStatus}.`), ...ag.logs],
+        };
+      }),
+    }));
+  }, []);
 
   const hireNewAgent = useCallback(
     (input: {
