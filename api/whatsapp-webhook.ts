@@ -75,10 +75,31 @@ interface ParsedBillDraft {
 const GRAPH_VERSION = process.env.WHATSAPP_CLOUD_API_VERSION || 'v21.0';
 const VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || 'medagent_sai_verify_2027';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
-const APP_BASE_URL = (process.env.APP_BASE_URL || 'https://med-erp-jet.vercel.app').replace(/\/+$/, '');
+const APP_BASE_URL = (process.env.APP_BASE_URL || 'https://med-erp-jet.vercel.app').replace(
+  /\/+$/,
+  ''
+);
+
+let firestoreSettingsApplied = false;
 
 function normalizePhone(phone: string): string {
   return phone.replace(/\D/g, '');
+}
+
+function stripUndefined<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefined(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefined(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
 }
 
 function getAdminDb() {
@@ -112,7 +133,17 @@ function getAdminDb() {
       initializeApp({ projectId: envProjectId });
     }
   }
-  return getFirestore();
+
+  const db = getFirestore();
+  if (!firestoreSettingsApplied) {
+    try {
+      db.settings({ ignoreUndefinedProperties: true });
+    } catch {
+      // Ignore if Firestore settings were already locked by an earlier call
+    }
+    firestoreSettingsApplied = true;
+  }
+  return db;
 }
 
 function verifyMetaSignature(req: WebhookRequest): boolean {
@@ -345,7 +376,7 @@ async function saveChatMessage(params: {
     : undefined;
 
   await chatRef.set(
-    {
+    stripUndefined({
       contactPhone: phone,
       contactName: params.contactName || existingName || phone,
       lastMessage: params.text.slice(0, 140),
@@ -355,12 +386,12 @@ async function saveChatMessage(params: {
       isPatient: !params.isAllowedStaff,
       unreadCount:
         params.incrementUnread && !isDuplicateInbound ? FieldValue.increment(1) : FieldValue.increment(0),
-    },
+    }),
     { merge: true }
   );
 
   await msgRef.set(
-    {
+    stripUndefined({
       id: params.messageId,
       sender: params.sender,
       text: params.text,
@@ -370,7 +401,7 @@ async function saveChatMessage(params: {
       timestamp: now,
       isAiGenerated: Boolean(params.isAiGenerated),
       agentName: params.agentName || null,
-    },
+    }),
     { merge: true }
   );
 
@@ -427,6 +458,81 @@ async function lookupInventoryStock(medicalId: string, rawQuery: string): Promis
   return formatInventoryMatches(items, rawQuery, medicalId);
 }
 
+function parseBillDraftFallback(rawText: string): ParsedBillDraft {
+  const phoneMatch = rawText.match(/(?:\+?91[\s-]?)?([6-9]\d{9})/);
+  const nameMatch = rawText.match(/patient\s*name\s*[-:]\s*([^\n]+)/i);
+  const items: ParsedBillDraft['items'] = [];
+
+  for (const line of rawText.split(/\r?\n/)) {
+    const m = line.match(/^\s*[-*•]?\s*([A-Za-z0-9][A-Za-z0-9\s\-]+?)\s*[-–:]\s*(\d+)\s*(?:pcs|qty|tab|tabs|strip)?\s*$/i);
+    if (m) {
+      const name = m[1].trim();
+      if (/^(patient|mobile|phone|mode|doctor)\b/i.test(name)) continue;
+      items.push({ name, qty: Math.max(1, Number(m[2]) || 1) });
+    }
+  }
+
+  return {
+    patientName: nameMatch?.[1]?.trim() || 'Walk-in Patient',
+    patientPhone: phoneMatch?.[1] ? `91${phoneMatch[1]}` : '',
+    doctorName: null as unknown as undefined,
+    paymentMode: 'CASH',
+    refillCourseLabel: null as unknown as undefined,
+    items,
+  };
+}
+
+async function sendInteractiveOrTextReply(params: {
+  phoneNumberId: string;
+  accessToken: string;
+  to: string;
+  bodyText: string;
+  taskId: string;
+  confirmTitle: string;
+}) {
+  try {
+    return await sendWhatsAppMessage({
+      phoneNumberId: params.phoneNumberId,
+      accessToken: params.accessToken,
+      to: params.to,
+      payload: {
+        type: 'interactive',
+        interactive: {
+          type: 'button',
+          body: { text: params.bodyText.slice(0, 980) },
+          action: {
+            buttons: [
+              {
+                type: 'reply',
+                reply: {
+                  id: `CONFIRM_TASK:${params.taskId}`,
+                  title: params.confirmTitle.slice(0, 20),
+                },
+              },
+              {
+                type: 'reply',
+                reply: { id: `REJECT_TASK:${params.taskId}`, title: 'Reject' },
+              },
+            ],
+          },
+        },
+      },
+    });
+  } catch {
+    return sendWhatsAppMessage({
+      phoneNumberId: params.phoneNumberId,
+      accessToken: params.accessToken,
+      to: params.to,
+      payload: {
+        type: 'text',
+        text: {
+          body: `${params.bodyText}\n\nReply CONFIRM ${params.taskId} or REJECT ${params.taskId}.`,
+        },
+      },
+    });
+  }
+}
+
 async function createPendingBillDraft(params: {
   medicalId: string;
   from: string;
@@ -444,10 +550,11 @@ async function createPendingBillDraft(params: {
     ...(d.data() as Record<string, unknown>),
   }));
 
-  const extracted = (await callGeminiJson(
-    [],
-    `Extract pharmacy sale bill JSON from text: "${params.transcriptOrText}". Schema: { "patientName": string, "patientPhone": string, "doctorName"?: string, "paymentMode": "CASH"|"UPI"|"CARD"|"CREDIT", "refillCourseLabel"?: string, "items": [{ "name": string, "qty": number, "isChronic"?: boolean, "courseDays"?: number }] }`
-  )) as ParsedBillDraft | null;
+  const extracted =
+    ((await callGeminiJson(
+      [],
+      `Extract pharmacy sale bill JSON from text: "${params.transcriptOrText}". Schema: { "patientName": string, "patientPhone": string, "doctorName"?: string, "paymentMode": "CASH"|"UPI"|"CARD"|"CREDIT", "refillCourseLabel"?: string, "items": [{ "name": string, "qty": number, "isChronic"?: boolean, "courseDays"?: number }] }`
+    )) as ParsedBillDraft | null) || parseBillDraftFallback(params.transcriptOrText);
 
   const matchedItems = (extracted?.items || []).map((rawItem) => {
     const targetName = String(rawItem.name || '').toLowerCase();
@@ -456,15 +563,16 @@ async function createPendingBillDraft(params: {
         .toLowerCase()
         .includes(targetName.split(' ')[0] || '')
     );
-    return {
+    const courseDays = Number(rawItem.courseDays || hit?.defaultCourseDays || 0);
+    return stripUndefined({
       medicineId: hit ? String(hit.id) : `custom-${Date.now()}`,
       name: hit ? String(hit.name) : rawItem.name,
       qty: Math.max(1, Number(rawItem.qty) || 1),
       sellingRate: hit ? Number(hit.sellingRate ?? hit.mrp ?? 0) : 0,
       gstPercent: hit ? Number(hit.gstPercent ?? 0) : 0,
       isChronic: Boolean(rawItem.isChronic || hit?.isChronic),
-      courseDays: Number(rawItem.courseDays || hit?.defaultCourseDays || 0) || undefined,
-    };
+      courseDays: courseDays > 0 ? courseDays : null,
+    });
   });
 
   const subtotal = matchedItems.reduce((sum, it) => sum + it.sellingRate * it.qty, 0);
@@ -475,39 +583,41 @@ async function createPendingBillDraft(params: {
   const grandTotal = Number((subtotal + gstTotal).toFixed(2));
 
   const taskId = `TASK-BILL-${Date.now().toString().slice(-6)}`;
-  const parsedPayload = {
+  const parsedPayload = stripUndefined({
     patientName: extracted?.patientName || 'Walk-in Patient',
     patientPhone: normalizePhone(extracted?.patientPhone || ''),
-    doctorName: extracted?.doctorName,
+    doctorName: extracted?.doctorName ?? null,
     paymentMode: extracted?.paymentMode || 'CASH',
-    refillCourseLabel: extracted?.refillCourseLabel,
+    refillCourseLabel: extracted?.refillCourseLabel ?? null,
     items: matchedItems,
     subtotal: Number(subtotal.toFixed(2)),
     gstTotal: Number(gstTotal.toFixed(2)),
     grandTotal,
     rawTranscript: params.transcriptOrText,
     pdfPreviewUrl: `${APP_BASE_URL}/billing?draft=${encodeURIComponent(taskId)}`,
-  };
+  });
 
   await db
     .collection('medicals')
     .doc(params.medicalId)
     .collection('pending_confirmations')
     .doc(taskId)
-    .set({
-      id: taskId,
-      requestedByPhone: normalizePhone(params.from),
-      requestedByName: params.contactName || params.from,
-      agentName: 'BillingAgent',
-      actionType: 'BILL_CREATE',
-      parsedPayload,
-      summaryText: `Bill draft for ${parsedPayload.patientName} (${matchedItems.length} item(s), ₹${grandTotal.toFixed(2)}).`,
-      status: 'PENDING',
-      confidenceScore: matchedItems.length ? 90 : 60,
-      sourceMessageId: params.sourceMessageId,
-      idempotencyKey: `bill-${params.sourceMessageId}`,
-      createdAt: new Date().toISOString(),
-    });
+    .set(
+      stripUndefined({
+        id: taskId,
+        requestedByPhone: normalizePhone(params.from),
+        requestedByName: params.contactName || params.from,
+        agentName: 'BillingAgent',
+        actionType: 'BILL_CREATE',
+        parsedPayload,
+        summaryText: `Bill draft for ${parsedPayload.patientName} (${matchedItems.length} item(s), ₹${grandTotal.toFixed(2)}).`,
+        status: 'PENDING',
+        confidenceScore: matchedItems.length ? 90 : 60,
+        sourceMessageId: params.sourceMessageId,
+        idempotencyKey: `bill-${params.sourceMessageId}`,
+        createdAt: new Date().toISOString(),
+      })
+    );
 
   const linesText = matchedItems.length
     ? matchedItems
@@ -526,23 +636,13 @@ async function createPendingBillDraft(params: {
     `PDF / Print Preview: ${parsedPayload.pdfPreviewUrl}`,
   ].join('\n');
 
-  const sent = await sendWhatsAppMessage({
+  const sent = await sendInteractiveOrTextReply({
     phoneNumberId: params.phoneNumberId,
     accessToken: params.accessToken,
     to: params.from,
-    payload: {
-      type: 'interactive',
-      interactive: {
-        type: 'button',
-        body: { text: replyText.slice(0, 980) },
-        action: {
-          buttons: [
-            { type: 'reply', reply: { id: `CONFIRM_TASK:${taskId}`, title: 'Confirm & Bill' } },
-            { type: 'reply', reply: { id: `REJECT_TASK:${taskId}`, title: 'Reject' } },
-          ],
-        },
-      },
-    },
+    bodyText: replyText,
+    taskId,
+    confirmTitle: 'Confirm & Bill',
   });
 
   await saveChatMessage({
@@ -586,39 +686,31 @@ async function runPurchaseBillOcrWorkflow(args: {
     .doc(args.medicalId)
     .collection('pending_confirmations')
     .doc(taskId)
-    .set({
-      id: taskId,
-      requestedByPhone: normalizePhone(args.from),
-      requestedByName: args.contactName || args.from,
-      agentName: 'WhatsAppAgent',
-      actionType: 'PURCHASE_UPDATE',
-      parsedPayload: parsed || { rawCaption: args.caption || '' },
-      summaryText: `OCR purchase bill queued (${args.caption || 'photo'}). Awaiting confirmation.`,
-      status: 'PENDING',
-      confidenceScore: 92,
-      sourceMessageId: args.sourceMessageId,
-      idempotencyKey: `pur-${args.sourceMessageId}`,
-      createdAt: new Date().toISOString(),
-    });
+    .set(
+      stripUndefined({
+        id: taskId,
+        requestedByPhone: normalizePhone(args.from),
+        requestedByName: args.contactName || args.from,
+        agentName: 'WhatsAppAgent',
+        actionType: 'PURCHASE_UPDATE',
+        parsedPayload: parsed || { rawCaption: args.caption || '' },
+        summaryText: `OCR purchase bill queued (${args.caption || 'photo'}). Awaiting confirmation.`,
+        status: 'PENDING',
+        confidenceScore: 92,
+        sourceMessageId: args.sourceMessageId,
+        idempotencyKey: `pur-${args.sourceMessageId}`,
+        createdAt: new Date().toISOString(),
+      })
+    );
 
   const replyText = `Purchase bill received (${taskId}). Confirm below to update StockAgent & LedgerAgent.`;
-  const sent = await sendWhatsAppMessage({
+  const sent = await sendInteractiveOrTextReply({
     phoneNumberId: args.phoneNumberId,
     accessToken: args.accessToken,
     to: args.from,
-    payload: {
-      type: 'interactive',
-      interactive: {
-        type: 'button',
-        body: { text: replyText },
-        action: {
-          buttons: [
-            { type: 'reply', reply: { id: `CONFIRM_TASK:${taskId}`, title: 'Yes, Update DB' } },
-            { type: 'reply', reply: { id: `REJECT_TASK:${taskId}`, title: 'Reject' } },
-          ],
-        },
-      },
-    },
+    bodyText: replyText,
+    taskId,
+    confirmTitle: 'Yes, Update DB',
   });
 
   await saveChatMessage({
@@ -742,107 +834,111 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
           }
 
           for (const msg of change.value.messages || []) {
-            const senderPhone = normalizePhone(msg.from);
-            const contactName = contactsMap.get(senderPhone);
-            const staffRole = staffRoles.get(senderPhone) || null;
-            const isAllowedStaff = allowedNumbers.includes(senderPhone) && staffRole !== null;
+            try {
+              const senderPhone = normalizePhone(msg.from);
+              const contactName = contactsMap.get(senderPhone);
+              const staffRole = staffRoles.get(senderPhone) || null;
+              const isAllowedStaff = allowedNumbers.includes(senderPhone) && staffRole !== null;
 
-            const inboundText =
-              msg.type === 'text'
-                ? msg.text?.body || ''
-                : msg.type === 'image'
-                  ? msg.image?.caption || '[Purchase bill photo]'
-                  : msg.type === 'audio'
-                    ? '[Voice note]'
-                    : msg.interactive?.button_reply?.title || '[Interactive reply]';
+              const inboundText =
+                msg.type === 'text'
+                  ? msg.text?.body || ''
+                  : msg.type === 'image'
+                    ? msg.image?.caption || '[Purchase bill photo]'
+                    : msg.type === 'audio'
+                      ? '[Voice note]'
+                      : msg.interactive?.button_reply?.title || '[Interactive reply]';
 
-            const isDuplicate = await saveChatMessage({
-              medicalId,
-              contactPhone: senderPhone,
-              contactName,
-              isAllowedStaff,
-              staffRole,
-              messageId: msg.id,
-              sender: senderPhone,
-              text: inboundText,
-              direction: 'inbound',
-              status: 'read',
-              mediaType:
-                msg.type === 'image' || msg.type === 'audio' || msg.type === 'document'
-                  ? msg.type
-                  : 'text',
-              incrementUnread: true,
-            });
+              const isDuplicate = await saveChatMessage({
+                medicalId,
+                contactPhone: senderPhone,
+                contactName,
+                isAllowedStaff,
+                staffRole,
+                messageId: msg.id,
+                sender: senderPhone,
+                text: inboundText,
+                direction: 'inbound',
+                status: 'read',
+                mediaType:
+                  msg.type === 'image' || msg.type === 'audio' || msg.type === 'document'
+                    ? msg.type
+                    : 'text',
+                incrementUnread: true,
+              });
 
-            if (isDuplicate) continue;
+              if (isDuplicate) continue;
 
-            if (msg.type === 'interactive' && msg.interactive?.button_reply && isAllowedStaff) {
-              const replyId = msg.interactive.button_reply.id;
-              const [action, taskId] = replyId.split(':');
-              if (taskId && (action === 'CONFIRM_TASK' || action === 'REJECT_TASK')) {
-                await db
-                  .collection('medicals')
-                  .doc(medicalId)
-                  .collection('pending_confirmations')
-                  .doc(taskId)
-                  .set(
-                    {
-                      status: action === 'CONFIRM_TASK' ? 'CONFIRMED' : 'REJECTED',
-                      resolvedBy: senderPhone,
-                      resolvedAt: new Date().toISOString(),
-                    },
-                    { merge: true }
-                  );
+              if (msg.type === 'interactive' && msg.interactive?.button_reply && isAllowedStaff) {
+                const replyId = msg.interactive.button_reply.id;
+                const [action, taskId] = replyId.split(':');
+                if (taskId && (action === 'CONFIRM_TASK' || action === 'REJECT_TASK')) {
+                  await db
+                    .collection('medicals')
+                    .doc(medicalId)
+                    .collection('pending_confirmations')
+                    .doc(taskId)
+                    .set(
+                      {
+                        status: action === 'CONFIRM_TASK' ? 'CONFIRMED' : 'REJECTED',
+                        resolvedBy: senderPhone,
+                        resolvedAt: new Date().toISOString(),
+                      },
+                      { merge: true }
+                    );
+                }
+                continue;
               }
-              continue;
-            }
 
-            if (!isAllowedStaff || !staffRole || !accessToken) continue;
+              if (!isAllowedStaff || !staffRole || !accessToken) continue;
 
-            if (msg.type === 'image' && msg.image?.id) {
-              await runPurchaseBillOcrWorkflow({
-                medicalId,
-                from: senderPhone,
-                contactName,
-                staffRole,
-                imageId: msg.image.id,
-                sourceMessageId: msg.id,
-                caption: msg.image.caption,
-                phoneNumberId,
-                accessToken,
-              });
-            } else if (msg.type === 'audio' && msg.audio?.id) {
-              const { bytes, mimeType } = await fetchWhatsAppMediaBytes(msg.audio.id, accessToken);
-              const transcriptObj = await callGeminiJson(
-                [{ inline_data: { mime_type: mimeType, data: bytes.toString('base64') } }],
-                'Transcribe this Hindi/Hinglish/English pharmacy voice note into JSON: { transcript }'
-              );
-              const transcript =
-                typeof transcriptObj?.transcript === 'string'
-                  ? transcriptObj.transcript
-                  : '[Voice note queued for transcription]';
+              if (msg.type === 'image' && msg.image?.id) {
+                await runPurchaseBillOcrWorkflow({
+                  medicalId,
+                  from: senderPhone,
+                  contactName,
+                  staffRole,
+                  imageId: msg.image.id,
+                  sourceMessageId: msg.id,
+                  caption: msg.image.caption,
+                  phoneNumberId,
+                  accessToken,
+                });
+              } else if (msg.type === 'audio' && msg.audio?.id) {
+                const { bytes, mimeType } = await fetchWhatsAppMediaBytes(msg.audio.id, accessToken);
+                const transcriptObj = await callGeminiJson(
+                  [{ inline_data: { mime_type: mimeType, data: bytes.toString('base64') } }],
+                  'Transcribe this Hindi/Hinglish/English pharmacy voice note into JSON: { transcript }'
+                );
+                const transcript =
+                  typeof transcriptObj?.transcript === 'string'
+                    ? transcriptObj.transcript
+                    : '[Voice note queued for transcription]';
 
-              await runBillingWorkflow({
-                medicalId,
-                from: senderPhone,
-                contactName,
-                staffRole,
-                transcriptOrText: transcript,
-                sourceMessageId: msg.id,
-                phoneNumberId,
-                accessToken,
-              });
-            } else if (msg.type === 'text' && msg.text?.body) {
-              await runBillingWorkflow({
-                medicalId,
-                from: senderPhone,
-                contactName,
-                staffRole,
-                transcriptOrText: msg.text.body,
-                sourceMessageId: msg.id,
-                phoneNumberId,
-                accessToken,
-              });
+                await runBillingWorkflow({
+                  medicalId,
+                  from: senderPhone,
+                  contactName,
+                  staffRole,
+                  transcriptOrText: transcript,
+                  sourceMessageId: msg.id,
+                  phoneNumberId,
+                  accessToken,
+                });
+              } else if (msg.type === 'text' && msg.text?.body) {
+                await runBillingWorkflow({
+                  medicalId,
+                  from: senderPhone,
+                  contactName,
+                  staffRole,
+                  transcriptOrText: msg.text.body,
+                  sourceMessageId: msg.id,
+                  phoneNumberId,
+                  accessToken,
+                });
+              }
+            } catch (msgErr) {
+              console.error(`WhatsApp message handling error (${msg.id}):`, msgErr);
             }
           }
         }
