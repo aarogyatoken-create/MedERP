@@ -7,11 +7,23 @@ service firebase.storage {
       return request.auth != null;
     }
 
+    function memberDocPath(medicalId) {
+      return /databases/(default)/documents/medicals/$(medicalId)/members/$(request.auth.uid);
+    }
+
     function belongsToMedical(medicalId) {
       return isSignedIn() && (
         request.auth.token.medicalId == medicalId ||
-        firestore.exists(
-          /databases/(default)/documents/medicals/$(medicalId)/members/$(request.auth.uid)
+        firestore.exists(memberDocPath(medicalId))
+      );
+    }
+
+    function isStorageOwner(medicalId) {
+      return isSignedIn() && (
+        (request.auth.token.medicalId == medicalId && request.auth.token.role == 'OWNER') ||
+        (
+          firestore.exists(memberDocPath(medicalId)) &&
+          firestore.get(memberDocPath(medicalId)).data.get('role', '') == 'OWNER'
         )
       );
     }
@@ -24,13 +36,7 @@ service firebase.storage {
         && request.resource.size < 10 * 1024 * 1024
         && request.resource.contentType.matches('image/.*|application/pdf|audio/.*');
 
-      allow delete: if belongsToMedical(medicalId)
-        && (
-          request.auth.token.role == 'OWNER' ||
-          firestore.get(
-            /databases/(default)/documents/medicals/$(medicalId)/members/$(request.auth.uid)
-          ).data.get('role', '') == 'OWNER'
-        );
+      allow delete: if isStorageOwner(medicalId);
     }
 
     match /{allPaths=**} {
