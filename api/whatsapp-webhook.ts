@@ -220,6 +220,29 @@ export async function sendWhatsAppMessage(params: {
   return res.json() as Promise<{ messages?: Array<{ id: string }> }>;
 }
 
+export async function sendWhatsAppDocument(params: {
+  phoneNumberId: string;
+  accessToken: string;
+  to: string;
+  documentUrl: string;
+  filename: string;
+  caption?: string;
+}) {
+  return sendWhatsAppMessage({
+    phoneNumberId: params.phoneNumberId,
+    accessToken: params.accessToken,
+    to: params.to,
+    payload: {
+      type: 'document',
+      document: {
+        link: params.documentUrl,
+        filename: params.filename,
+        ...(params.caption ? { caption: params.caption } : {}),
+      },
+    },
+  });
+}
+
 export async function fetchWhatsAppMediaBytes(
   mediaId: string,
   accessToken: string
@@ -377,6 +400,8 @@ async function saveChatMessage(params: {
   direction: 'inbound' | 'outbound';
   status: 'sent' | 'delivered' | 'read';
   mediaType?: 'text' | 'image' | 'audio' | 'document';
+  mediaUrl?: string;
+  fileName?: string;
   isAiGenerated?: boolean;
   agentName?: string;
   incrementUnread?: boolean;
@@ -422,6 +447,8 @@ async function saveChatMessage(params: {
       sender: params.sender,
       text: params.text,
       mediaType: params.mediaType || 'text',
+      mediaUrl: params.mediaUrl || null,
+      fileName: params.fileName || null,
       direction: params.direction,
       status: params.status,
       timestamp: now,
@@ -637,7 +664,6 @@ async function createPendingBillDraft(params: {
     gstTotal: Number(gstTotal.toFixed(2)),
     grandTotal,
     rawTranscript: params.transcriptOrText,
-    pdfPreviewUrl: `${APP_BASE_URL}/billing?draft=${encodeURIComponent(taskId)}`,
   });
 
   await db
@@ -677,7 +703,6 @@ async function createPendingBillDraft(params: {
     `Mode: ${parsedPayload.paymentMode} | Subtotal: ₹${Number(parsedPayload.subtotal || 0).toFixed(2)} | GST: ₹${Number(parsedPayload.gstTotal || 0).toFixed(2)}`,
     `Est. Total (incl. GST): *₹${grandTotal.toFixed(2)}*`,
     linesText,
-    `Draft Preview: ${parsedPayload.pdfPreviewUrl}`,
   ].join('\n');
 
   const sent = await sendInteractiveOrTextReply({
@@ -831,6 +856,9 @@ async function commitConfirmedBillTask(params: {
     const paymentMode = payload.paymentMode || 'CASH';
     const patientName = payload.patientName || 'Walk-in Patient';
     const patientPhone = normalizePhone(payload.patientPhone || '');
+    const pdfUrl = `${APP_BASE_URL}/api/invoice-pdf?medicalId=${encodeURIComponent(
+      params.medicalId
+    )}&billId=${encodeURIComponent(billId)}`;
 
     const billDoc = stripUndefined({
       id: billId,
@@ -844,6 +872,7 @@ async function commitConfirmedBillTask(params: {
       gstTotal,
       grandTotal,
       paymentMode,
+      pdfUrl,
       refillCourseLabel: payload.refillCourseLabel ?? null,
       createdByAgent: 'WhatsAppAgent',
       sourceTaskId: params.taskId,
@@ -876,6 +905,7 @@ async function commitConfirmedBillTask(params: {
         resolvedAt: now,
         confirmedBillId: billId,
         confirmedBillNo: billNo,
+        pdfUrl,
       },
       { merge: true }
     );
@@ -888,19 +918,21 @@ async function commitConfirmedBillTask(params: {
       grandTotal,
       paymentMode,
       itemCount: lineItems.length,
+      pdfUrl,
     };
   });
 
   if (result.outcome === 'CREATED' && params.phoneNumberId && params.accessToken) {
+    const filename = `${result.billNo}.pdf`;
     const confirmText = [
       `✅ *Invoice Generated: ${result.billNo}*`,
       `Patient: *${result.patientName}*`,
       `Items: ${result.itemCount} | Mode: ${result.paymentMode}`,
       `Grand Total: *₹${result.grandTotal.toFixed(2)}*`,
-      `Inventory stock deducted & saved in Recent Bills.`,
+      `PDF bill attached below.`,
     ].join('\n');
 
-    const sent = await sendWhatsAppMessage({
+    const sentText = await sendWhatsAppMessage({
       phoneNumberId: params.phoneNumberId,
       accessToken: params.accessToken,
       to: params.actorPhone,
@@ -912,9 +944,35 @@ async function commitConfirmedBillTask(params: {
       contactPhone: params.actorPhone,
       isAllowedStaff: true,
       staffRole: 'STAFF',
-      messageId: sent.messages?.[0]?.id || `out-bill-${Date.now()}`,
+      messageId: sentText.messages?.[0]?.id || `out-bill-${Date.now()}`,
       sender: 'BillingAgent',
       text: confirmText,
+      direction: 'outbound',
+      status: 'sent',
+      isAiGenerated: true,
+      agentName: 'BillingAgent',
+    });
+
+    const sentDoc = await sendWhatsAppDocument({
+      phoneNumberId: params.phoneNumberId,
+      accessToken: params.accessToken,
+      to: params.actorPhone,
+      documentUrl: result.pdfUrl,
+      filename,
+      caption: `${result.billNo} — ${result.patientName} (Rs.${result.grandTotal.toFixed(2)})`,
+    });
+
+    await saveChatMessage({
+      medicalId: params.medicalId,
+      contactPhone: params.actorPhone,
+      isAllowedStaff: true,
+      staffRole: 'STAFF',
+      messageId: sentDoc.messages?.[0]?.id || `out-pdf-${Date.now()}`,
+      sender: 'BillingAgent',
+      text: `📄 ${filename}`,
+      mediaType: 'document',
+      mediaUrl: result.pdfUrl,
+      fileName: filename,
       direction: 'outbound',
       status: 'sent',
       isAiGenerated: true,
