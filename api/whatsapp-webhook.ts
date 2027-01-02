@@ -179,9 +179,24 @@ function parseAllowedStaffMap(entries: AllowedNumberEntry[] | undefined): Map<st
   for (const entry of entries || []) {
     if (entry.active === false || !entry.phone) continue;
     const phone = normalizePhone(entry.phone);
+    if (!phone) continue;
     const normalizedRole = String(entry.role || '').toUpperCase();
     const role: StaffRole = normalizedRole === 'OWNER' ? 'OWNER' : 'STAFF';
     map.set(phone, role);
+  }
+  return map;
+}
+
+function getEnvFallbackStaffMap(): Map<string, StaffRole> {
+  const map = new Map<string, StaffRole>();
+  const raw = process.env.ALLOWED_WHATSAPP_STAFF || '';
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const [phoneRaw, roleRaw] = trimmed.split(':');
+    const phone = normalizePhone(phoneRaw || '');
+    if (!phone) continue;
+    map.set(phone, String(roleRaw || '').toUpperCase() === 'OWNER' ? 'OWNER' : 'STAFF');
   }
   return map;
 }
@@ -193,6 +208,7 @@ async function resolveTenantByPhoneNumberId(phoneNumberId?: string): Promise<{
 }> {
   const fallbackId = process.env.DEFAULT_MEDICAL_ID || 'MED-DEMO-001';
   const db = getAdminDb();
+  const envMap = getEnvFallbackStaffMap();
 
   if (phoneNumberId) {
     const snap = await db
@@ -205,6 +221,9 @@ async function resolveTenantByPhoneNumberId(phoneNumberId?: string): Promise<{
       const doc = snap.docs[0];
       const data = doc.data() as { allowedWhatsAppNumbers?: AllowedNumberEntry[] };
       const staffRoles = parseAllowedStaffMap(data.allowedWhatsAppNumbers);
+      for (const [phone, role] of envMap.entries()) {
+        if (!staffRoles.has(phone)) staffRoles.set(phone, role);
+      }
       return {
         medicalId: doc.id,
         allowedNumbers: Array.from(staffRoles.keys()),
@@ -216,6 +235,9 @@ async function resolveTenantByPhoneNumberId(phoneNumberId?: string): Promise<{
   const fallbackDoc = await db.collection('medicals').doc(fallbackId).get();
   const data = (fallbackDoc.data() || {}) as { allowedWhatsAppNumbers?: AllowedNumberEntry[] };
   const staffRoles = parseAllowedStaffMap(data.allowedWhatsAppNumbers);
+  for (const [phone, role] of envMap.entries()) {
+    if (!staffRoles.has(phone)) staffRoles.set(phone, role);
+  }
 
   return {
     medicalId: fallbackId,
@@ -298,10 +320,15 @@ async function saveChatMessage(params: {
     .collection('whatsapp_chats')
     .doc(phone);
 
+  const existingSnap = await chatRef.get();
+  const existingName = existingSnap.exists
+    ? (existingSnap.data() as { contactName?: string })?.contactName
+    : undefined;
+
   await chatRef.set(
     {
       contactPhone: phone,
-      contactName: params.contactName || phone,
+      contactName: params.contactName || existingName || phone,
       lastMessage: params.text.slice(0, 140),
       lastTimestamp: now,
       isAllowedStaff: params.isAllowedStaff,
@@ -328,22 +355,21 @@ async function saveChatMessage(params: {
   );
 }
 
-async function lookupInventoryStock(medicalId: string, rawQuery: string): Promise<string> {
-  const db = getAdminDb();
-  const snap = await db.collection('medicals').doc(medicalId).collection('inventory').get();
-  if (snap.empty) {
-    return `Inventory empty for ${medicalId}.`;
-  }
-
+function formatInventoryMatches(
+  items: Array<Record<string, unknown>>,
+  rawQuery: string,
+  medicalId: string
+): string {
   const cleaned = rawQuery
-    .replace(/\b(stock|qty|quantity|available|batch|expiry|exp|rate|price|tab|tablet|cap|capsule|syr|syrup|ka|ki|ke|hai|batao|check)\b/gi, ' ')
+    .replace(
+      /\b(stock|qty|quantity|available|batch|expiry|exp|rate|price|tab|tablet|cap|capsule|syr|syrup|ka|ki|ke|hai|batao|check)\b/gi,
+      ' '
+    )
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
 
   const tokens = cleaned.split(' ').filter((t) => t.length >= 2);
-  const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }));
-
   const matches = items
     .filter((m) => {
       const hay = `${m.name || ''} ${m.salt || ''} ${m.batchNo || ''}`.toLowerCase();
@@ -366,6 +392,17 @@ async function lookupInventoryStock(medicalId: string, rawQuery: string): Promis
       return `📦 *${name}*\n• Stock: ${qty} | Batch: ${batch}\n• Exp: ${exp} | Rate: ₹${rate}`;
     })
     .join('\n\n');
+}
+
+async function lookupInventoryStock(medicalId: string, rawQuery: string): Promise<string> {
+  const db = getAdminDb();
+  const snap = await db.collection('medicals').doc(medicalId).collection('inventory').get();
+  if (snap.empty) {
+    return `Inventory empty for ${medicalId}. Use "Sync to Firebase" in Settings.`;
+  }
+
+  const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }));
+  return formatInventoryMatches(items, rawQuery, medicalId);
 }
 
 async function runPurchaseBillOcrWorkflow(args: {
