@@ -96,6 +96,15 @@ interface StoredBillDraftPayload {
   pdfPreviewUrl?: string;
 }
 
+interface StoredStockAdjustPayload {
+  medicineId: string;
+  medicineName: string;
+  batchNo: string;
+  currentQty: number;
+  delta: number;
+  reason: string;
+}
+
 const GRAPH_VERSION = process.env.WHATSAPP_CLOUD_API_VERSION || 'v21.0';
 const VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || 'medagent_sai_verify_2027';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
@@ -461,6 +470,114 @@ async function saveChatMessage(params: {
   return isDuplicateInbound;
 }
 
+function isLowStockReportQuery(text: string): boolean {
+  return /\b(low\s*stock|reorder|shortage|kam\s*stock|out\s*of\s*stock|zero\s*stock|stock\s*alert)\b/i.test(
+    text
+  );
+}
+
+function isExpiryReportQuery(text: string): boolean {
+  return /\b(expiry\s*list|near\s*expiry|expiring|expired|exp\s*list|expire)\b/i.test(text);
+}
+
+function parseStockAdjustCommand(
+  text: string
+): { queryName: string; delta: number; reason: string } | null {
+  const m = text.match(
+    /(?:stock|inventory)?\s*(.+?)\s*(?:me|mein|ka|ki)?\s*([+-]\s*\d+|\d+\s*(?:add|jodo|jodna|badhao|kam|ghatao|ghatana|minus|deduct))\b/i
+  );
+  if (!m) return null;
+
+  const rawName = m[1]
+    .replace(/\b(stock|inventory|update|adjust|set|karo|krdo|please|banao|bill)\b/gi, ' ')
+    .trim();
+  if (!rawName || rawName.length < 2) return null;
+
+  const rawOp = m[2].replace(/\s+/g, '').toLowerCase();
+  let delta = 0;
+  if (/^[+-]\d+$/.test(rawOp)) {
+    delta = Number(rawOp);
+  } else {
+    const num = Number((rawOp.match(/\d+/) || ['0'])[0]);
+    if (!num) return null;
+    delta = /(kam|ghat|minus|deduct)/.test(rawOp) ? -num : num;
+  }
+
+  if (!delta) return null;
+  return {
+    queryName: rawName,
+    delta,
+    reason: delta > 0 ? 'WhatsApp stock restock' : 'WhatsApp stock adjustment',
+  };
+}
+
+function formatLowStockReport(
+  items: Array<Record<string, unknown>>,
+  medicalId: string
+): string {
+  const lowItems = items
+    .filter((m) => {
+      const qty = Number(m.stockQty ?? 0);
+      const reorder = Number(m.reorderLevel ?? 15);
+      return qty <= reorder;
+    })
+    .sort((a, b) => Number(a.stockQty ?? 0) - Number(b.stockQty ?? 0))
+    .slice(0, 12);
+
+  if (!lowItems.length) {
+    return `✅ All SKUs in *${medicalId}* are above reorder level. Total items: ${items.length}.`;
+  }
+
+  const lines = lowItems.map((m, idx) => {
+    const name = String(m.name || m.id);
+    const qty = Number(m.stockQty ?? 0);
+    const reorder = Number(m.reorderLevel ?? 15);
+    const batch = String(m.batchNo || '-');
+    const tag = qty === 0 ? 'OUT OF STOCK' : 'LOW';
+    return `${idx + 1}. *${name}* [${tag}] — Qty: *${qty}* (Reorder: ${reorder}, Batch: ${batch})`;
+  });
+
+  return [
+    `📉 *Low Stock Report (${medicalId})*`,
+    `Showing ${lowItems.length} item(s) at/below reorder level:`,
+    ...lines,
+  ].join('\n');
+}
+
+function formatExpiryReport(
+  items: Array<Record<string, unknown>>,
+  medicalId: string
+): string {
+  const now = new Date();
+  const cutoff = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000);
+
+  const expiring = items
+    .filter((m) => {
+      const rawExp = String(m.expiryDate || '');
+      if (!rawExp) return false;
+      const dt = new Date(rawExp.length === 7 ? `${rawExp}-28` : rawExp);
+      return !Number.isNaN(dt.getTime()) && dt <= cutoff;
+    })
+    .sort((a, b) => String(a.expiryDate || '').localeCompare(String(b.expiryDate || '')))
+    .slice(0, 10);
+
+  if (!expiring.length) {
+    return `✅ No batches expiring within 90 days in *${medicalId}*.`;
+  }
+
+  const lines = expiring.map((m, idx) => {
+    const name = String(m.name || m.id);
+    const exp = String(m.expiryDate || '-').slice(0, 10);
+    const qty = Number(m.stockQty ?? 0);
+    return `${idx + 1}. *${name}* — Exp: *${exp}* (Qty: ${qty}, Batch: ${String(m.batchNo || '-')})`;
+  });
+
+  return [
+    `⏳ *Expiry Alert (<= 90 days, ${medicalId})*`,
+    ...lines,
+  ].join('\n');
+}
+
 function formatInventoryMatches(
   items: Array<Record<string, unknown>>,
   rawQuery: string,
@@ -468,7 +585,7 @@ function formatInventoryMatches(
 ): string {
   const cleaned = rawQuery
     .replace(
-      /\b(stock|qty|quantity|available|batch|expiry|exp|rate|price|tab|tablet|cap|capsule|syr|syrup|ka|ki|ke|hai|batao|check)\b/gi,
+      /\b(stock|qty|quantity|available|batch|expiry|exp|rate|price|tab|tablet|cap|capsule|syr|syrup|ka|ki|ke|hai|batao|check|list)\b/gi,
       ' '
     )
     .replace(/\s+/g, ' ')
@@ -485,17 +602,19 @@ function formatInventoryMatches(
     .slice(0, 4);
 
   if (!matches.length) {
-    return `No matching stock found for "${rawQuery}" in ${medicalId}.`;
+    return `No matching stock found for "${rawQuery}" in ${medicalId}. Try *"low stock list batao"* or *"expiry list"*.`;
   }
 
   return matches
     .map((m) => {
       const name = String(m.name || m.id);
       const qty = Number(m.stockQty ?? 0);
+      const reorder = Number(m.reorderLevel ?? 15);
       const batch = String(m.batchNo || '-');
       const exp = String(m.expiryDate || '-');
       const rate = m.sellingRate ?? m.mrp ?? '-';
-      return `📦 *${name}*\n• Stock: ${qty} | Batch: ${batch}\n• Exp: ${exp} | Rate: ₹${rate}`;
+      const statusTag = qty <= 0 ? 'OUT' : qty <= reorder ? 'LOW' : 'OK';
+      return `📦 *${name}* [${statusTag}]\n• Stock: ${qty} (Reorder: ${reorder}) | Batch: ${batch}\n• Exp: ${exp} | Rate: ₹${rate}`;
     })
     .join('\n\n');
 }
@@ -508,6 +627,12 @@ async function lookupInventoryStock(medicalId: string, rawQuery: string): Promis
   }
 
   const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }));
+  if (isLowStockReportQuery(rawQuery)) {
+    return formatLowStockReport(items, medicalId);
+  }
+  if (isExpiryReportQuery(rawQuery)) {
+    return formatExpiryReport(items, medicalId);
+  }
   return formatInventoryMatches(items, rawQuery, medicalId);
 }
 
@@ -602,6 +727,115 @@ async function sendInteractiveOrTextReply(params: {
   }
 }
 
+async function createPendingStockAdjustDraft(params: {
+  medicalId: string;
+  from: string;
+  contactName?: string;
+  queryName: string;
+  delta: number;
+  reason: string;
+  sourceMessageId: string;
+  phoneNumberId: string;
+  accessToken: string;
+  staffRole: StaffRole;
+}) {
+  const db = getAdminDb();
+  const invSnap = await db.collection('medicals').doc(params.medicalId).collection('inventory').get();
+  const token = params.queryName.toLowerCase().split(/\s+/)[0] || '';
+  const hit = invSnap.docs
+    .map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }))
+    .find((m) => String(m.name || '').toLowerCase().includes(token));
+
+  if (!hit) {
+    const errText = `Stock item "${params.queryName}" not found in ${params.medicalId}.`;
+    const sent = await sendWhatsAppMessage({
+      phoneNumberId: params.phoneNumberId,
+      accessToken: params.accessToken,
+      to: params.from,
+      payload: { type: 'text', text: { body: errText } },
+    });
+    await saveChatMessage({
+      medicalId: params.medicalId,
+      contactPhone: params.from,
+      contactName: params.contactName,
+      isAllowedStaff: true,
+      staffRole: params.staffRole,
+      messageId: sent.messages?.[0]?.id || `out-${Date.now()}`,
+      sender: 'StockAgent',
+      text: errText,
+      direction: 'outbound',
+      status: 'sent',
+      isAiGenerated: true,
+      agentName: 'StockAgent',
+    });
+    return;
+  }
+
+  const taskId = `TASK-STK-${Date.now().toString().slice(-6)}`;
+  const currentQty = Number(hit.stockQty ?? 0);
+  const nextQty = Math.max(0, currentQty + params.delta);
+  const payload: StoredStockAdjustPayload = {
+    medicineId: String(hit.id),
+    medicineName: String(hit.name || hit.id),
+    batchNo: String(hit.batchNo || '-'),
+    currentQty,
+    delta: params.delta,
+    reason: params.reason,
+  };
+
+  await db
+    .collection('medicals')
+    .doc(params.medicalId)
+    .collection('pending_confirmations')
+    .doc(taskId)
+    .set(
+      stripUndefined({
+        id: taskId,
+        requestedByPhone: normalizePhone(params.from),
+        requestedByName: params.contactName || params.from,
+        agentName: 'StockAgent',
+        actionType: 'STOCK_ADJUST',
+        parsedPayload: payload,
+        summaryText: `Stock ${params.delta >= 0 ? '+' : ''}${params.delta} for ${payload.medicineName} (${currentQty} -> ${nextQty}).`,
+        status: 'PENDING',
+        confidenceScore: 95,
+        sourceMessageId: params.sourceMessageId,
+        idempotencyKey: `stk-${params.sourceMessageId}`,
+        createdAt: new Date().toISOString(),
+      })
+    );
+
+  const replyText = [
+    `📦 *Stock Adjustment Draft (${taskId})*`,
+    `Item: *${payload.medicineName}* (Batch: ${payload.batchNo})`,
+    `Change: *${params.delta >= 0 ? `+${params.delta}` : params.delta}* (${currentQty} → *${nextQty}*)`,
+  ].join('\n');
+
+  const sent = await sendInteractiveOrTextReply({
+    phoneNumberId: params.phoneNumberId,
+    accessToken: params.accessToken,
+    to: params.from,
+    bodyText: replyText,
+    taskId,
+    confirmTitle: 'Confirm Stock',
+  });
+
+  await saveChatMessage({
+    medicalId: params.medicalId,
+    contactPhone: params.from,
+    contactName: params.contactName,
+    isAllowedStaff: true,
+    staffRole: params.staffRole,
+    messageId: sent.messages?.[0]?.id || `out-${Date.now()}`,
+    sender: 'StockAgent',
+    text: replyText,
+    direction: 'outbound',
+    status: 'sent',
+    isAiGenerated: true,
+    agentName: 'StockAgent',
+  });
+}
+
 async function createPendingBillDraft(params: {
   medicalId: string;
   from: string;
@@ -664,6 +898,7 @@ async function createPendingBillDraft(params: {
     gstTotal: Number(gstTotal.toFixed(2)),
     grandTotal,
     rawTranscript: params.transcriptOrText,
+    pdfPreviewUrl: `${APP_BASE_URL}/billing?draft=${encodeURIComponent(taskId)}`,
   });
 
   await db
@@ -750,7 +985,7 @@ async function commitConfirmedBillTask(params: {
     const taskData = taskSnap.data() as {
       status?: string;
       actionType?: string;
-      parsedPayload?: StoredBillDraftPayload;
+      parsedPayload?: StoredBillDraftPayload | StoredStockAdjustPayload;
       confirmedBillId?: string;
       confirmedBillNo?: string;
     };
@@ -768,6 +1003,32 @@ async function commitConfirmedBillTask(params: {
     }
 
     const now = new Date().toISOString();
+
+    if (taskData.actionType === 'STOCK_ADJUST') {
+      const stkPayload = (taskData.parsedPayload || {}) as StoredStockAdjustPayload;
+      const invRef = medicalRef.collection('inventory').doc(stkPayload.medicineId);
+      const invSnap = await tx.get(invRef);
+      const curQty = invSnap.exists
+        ? Number((invSnap.data() as { stockQty?: number })?.stockQty ?? 0)
+        : Number(stkPayload.currentQty || 0);
+      const nextQty = Math.max(0, curQty + Number(stkPayload.delta || 0));
+
+      if (invSnap.exists) {
+        tx.update(invRef, { stockQty: nextQty, updatedAt: now });
+      }
+      tx.set(
+        taskRef,
+        { status: 'CONFIRMED', resolvedBy: params.actorPhone, resolvedAt: now },
+        { merge: true }
+      );
+      return {
+        outcome: 'STOCK_UPDATED' as const,
+        medicineName: stkPayload.medicineName || stkPayload.medicineId,
+        delta: Number(stkPayload.delta || 0),
+        nextQty,
+      };
+    }
+
     if (taskData.actionType !== 'BILL_CREATE') {
       tx.set(
         taskRef,
@@ -781,7 +1042,7 @@ async function commitConfirmedBillTask(params: {
       return { outcome: 'NON_BILL_CONFIRMED' as const };
     }
 
-    const payload = taskData.parsedPayload || {};
+    const payload = (taskData.parsedPayload || {}) as StoredBillDraftPayload;
     const draftItems = payload.items || [];
     const invSnap = await tx.get(medicalRef.collection('inventory'));
     const invDocs = invSnap.docs.map((d) => ({
@@ -922,6 +1183,30 @@ async function commitConfirmedBillTask(params: {
     };
   });
 
+  if (result.outcome === 'STOCK_UPDATED' && params.phoneNumberId && params.accessToken) {
+    const stkText = `✅ Stock updated for *${result.medicineName}* (${result.delta >= 0 ? `+${result.delta}` : result.delta}). New Qty: *${result.nextQty}*.`;
+    const sent = await sendWhatsAppMessage({
+      phoneNumberId: params.phoneNumberId,
+      accessToken: params.accessToken,
+      to: params.actorPhone,
+      payload: { type: 'text', text: { body: stkText } },
+    });
+    await saveChatMessage({
+      medicalId: params.medicalId,
+      contactPhone: params.actorPhone,
+      isAllowedStaff: true,
+      staffRole: 'STAFF',
+      messageId: sent.messages?.[0]?.id || `out-stk-${Date.now()}`,
+      sender: 'StockAgent',
+      text: stkText,
+      direction: 'outbound',
+      status: 'sent',
+      isAiGenerated: true,
+      agentName: 'StockAgent',
+    });
+    return;
+  }
+
   if (result.outcome === 'CREATED' && params.phoneNumberId && params.accessToken) {
     const filename = `${result.billNo}.pdf`;
     const confirmText = [
@@ -1060,7 +1345,50 @@ async function runBillingWorkflow(args: {
   accessToken: string;
 }) {
   const text = args.transcriptOrText.trim();
+  const isStockReport = isLowStockReportQuery(text) || isExpiryReportQuery(text);
+  const stockAdjust = parseStockAdjustCommand(text);
   const isStockQuery = /\b(stock|qty|quantity|available|batch|expiry|exp)\b/i.test(text);
+
+  if (isStockReport) {
+    const replyText = await lookupInventoryStock(args.medicalId, text);
+    const sent = await sendWhatsAppMessage({
+      phoneNumberId: args.phoneNumberId,
+      accessToken: args.accessToken,
+      to: args.from,
+      payload: { type: 'text', text: { body: replyText } },
+    });
+    await saveChatMessage({
+      medicalId: args.medicalId,
+      contactPhone: args.from,
+      contactName: args.contactName,
+      isAllowedStaff: true,
+      staffRole: args.staffRole,
+      messageId: sent.messages?.[0]?.id || `out-${Date.now()}`,
+      sender: 'StockAgent',
+      text: replyText,
+      direction: 'outbound',
+      status: 'sent',
+      isAiGenerated: true,
+      agentName: 'StockAgent',
+    });
+    return;
+  }
+
+  if (stockAdjust) {
+    await createPendingStockAdjustDraft({
+      medicalId: args.medicalId,
+      from: args.from,
+      contactName: args.contactName,
+      queryName: stockAdjust.queryName,
+      delta: stockAdjust.delta,
+      reason: stockAdjust.reason,
+      sourceMessageId: args.sourceMessageId,
+      phoneNumberId: args.phoneNumberId,
+      accessToken: args.accessToken,
+      staffRole: args.staffRole,
+    });
+    return;
+  }
 
   if (isBillingIntent(text) && !isStockQuery) {
     await createPendingBillDraft({
