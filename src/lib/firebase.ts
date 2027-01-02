@@ -10,18 +10,16 @@ import {
 } from 'firebase/firestore';
 import { getStorage, type FirebaseStorage } from 'firebase/storage';
 
-const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
-
 const firebaseConfig = {
-  apiKey: (env?.VITE_FIREBASE_API_KEY || '').trim(),
-  authDomain: (env?.VITE_FIREBASE_AUTH_DOMAIN || '').trim(),
-  projectId: (env?.VITE_FIREBASE_PROJECT_ID || '').trim(),
-  storageBucket: (env?.VITE_FIREBASE_STORAGE_BUCKET || '').trim(),
-  messagingSenderId: (env?.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim(),
-  appId: (env?.VITE_FIREBASE_APP_ID || '').trim(),
+  apiKey: (import.meta.env.VITE_FIREBASE_API_KEY || '').trim(),
+  authDomain: (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '').trim(),
+  projectId: (import.meta.env.VITE_FIREBASE_PROJECT_ID || '').trim(),
+  storageBucket: (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '').trim(),
+  messagingSenderId: (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim(),
+  appId: (import.meta.env.VITE_FIREBASE_APP_ID || '').trim(),
 };
 
-const PLACEHOLDER_PATTERNS = ['your_', 'demo', 'placeholder', 'changeme'];
+const PLACEHOLDER_PATTERNS = ['your_', 'placeholder', 'changeme'];
 
 function looksLikePlaceholder(value: string): boolean {
   const lower = value.toLowerCase();
@@ -29,9 +27,9 @@ function looksLikePlaceholder(value: string): boolean {
 }
 
 /**
- * Returns true when real Firebase credentials are provided via .env.
- * When false, the app seamlessly operates in local persisted demo mode
- * using the exact same `medicals/{medicalId}/...` schema.
+ * Returns true when real Firebase credentials are provided via env.
+ * When false, the app can fall back to local/demo mode using the same
+ * `medicals/{medicalId}/...` schema.
  */
 export const isFirebaseConfigured = Boolean(
   firebaseConfig.apiKey &&
@@ -97,7 +95,7 @@ export function getTenantPaths(medicalId: string) {
 export function getTenantRefs(medicalId: string) {
   if (!db) {
     throw new Error(
-      'Firebase is not configured. Add VITE_FIREBASE_* keys to .env to use live Firestore refs.'
+      'Firebase is not configured. Add VITE_FIREBASE_* keys to env to use live Firestore refs.'
     );
   }
   const firestore: Firestore = db;
