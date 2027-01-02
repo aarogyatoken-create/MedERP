@@ -11,6 +11,10 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function hasClaimForMedical(medicalId) {
+      return isAuthenticated() && request.auth.token.medicalId == medicalId;
+    }
+
     function memberPath(medicalId) {
       return /databases/$(database)/documents/medicals/$(medicalId)/members/$(request.auth.uid);
     }
@@ -23,26 +27,26 @@ service cloud.firestore {
       return get(memberPath(medicalId)).data;
     }
 
+    function isActiveMember(medicalId) {
+      return isMember(medicalId) && memberData(medicalId).get('active', true) == true;
+    }
+
     // Primary tenant guard: checks Firebase Auth custom claim `medicalId`
-    // (or membership doc for secondary staff accounts)
+    // or active membership doc for secondary staff accounts
     function belongsToMedical(medicalId) {
-      return isAuthenticated() && (
-        request.auth.token.medicalId == medicalId ||
-        isMember(medicalId)
-      );
+      return hasClaimForMedical(medicalId) || isActiveMember(medicalId);
     }
 
     function isOwner(medicalId) {
       return belongsToMedical(medicalId) && (
-        request.auth.token.role == 'OWNER' ||
-        (isMember(medicalId) && memberData(medicalId).get('role', '') == 'OWNER')
+        (hasClaimForMedical(medicalId) && request.auth.token.role == 'OWNER') ||
+        (isActiveMember(medicalId) && memberData(medicalId).get('role', '') == 'OWNER')
       );
     }
 
     function hasPermission(medicalId, perm) {
       return isOwner(medicalId) || (
-        isMember(medicalId) &&
-        memberData(medicalId).get('active', true) == true &&
+        isActiveMember(medicalId) &&
         perm in memberData(medicalId).get('permissions', [])
       );
     }
@@ -50,7 +54,7 @@ service cloud.firestore {
     // Root medical store document
     match /medicals/{medicalId} {
       allow read: if belongsToMedical(medicalId);
-      allow create: if isAuthenticated() && request.auth.token.medicalId == medicalId;
+      allow create: if hasClaimForMedical(medicalId);
       allow update: if isOwner(medicalId)
         // Prevent client-side overwrite or wipe of encrypted WhatsApp access token
         && request.resource.data.get('whatsappConfig', {}).get('accessTokenEncrypted', '')
@@ -90,7 +94,8 @@ service cloud.firestore {
         allow read: if belongsToMedical(medicalId);
         allow create: if hasPermission(medicalId, 'billing:write');
         allow update: if hasPermission(medicalId, 'billing:write')
-          && request.resource.data.billNo == resource.data.billNo;
+          && request.resource.data.billNo == resource.data.billNo
+          && request.resource.data.get('medicalId', medicalId) == resource.data.get('medicalId', medicalId);
         allow delete: if false; // GST invoices must never be deleted; issue credit note instead
       }
 
@@ -117,6 +122,7 @@ service cloud.firestore {
         allow update: if hasPermission(medicalId, 'agents:approve')
           && resource.data.status == 'PENDING'
           && request.resource.data.status in ['CONFIRMED', 'REJECTED']
+          && request.resource.data.get('resolvedBy', request.auth.uid) == request.auth.uid
           && request.resource.data.diff(resource.data).affectedKeys()
                .hasOnly(['status', 'resolvedAt', 'resolvedBy']);
         allow delete: if false;
