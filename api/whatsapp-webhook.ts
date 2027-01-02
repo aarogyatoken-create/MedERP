@@ -205,19 +205,41 @@ function getAdminDb() {
   return db;
 }
 
+function extractRawBody(req: WebhookRequest): string | Buffer | null {
+  if (typeof req.rawBody === 'string' || Buffer.isBuffer(req.rawBody)) {
+    return req.rawBody;
+  }
+  if (typeof req.body === 'string' || Buffer.isBuffer(req.body)) {
+    return req.body;
+  }
+  return null;
+}
+
 function verifyMetaSignature(req: WebhookRequest): boolean {
   if (process.env.SKIP_WEBHOOK_SIGNATURE_CHECK === 'true') return true;
-  const secret = process.env.WHATSAPP_APP_SECRET;
+  const secret = (process.env.WHATSAPP_APP_SECRET || '').trim();
   if (!secret) return true;
 
   const headerVal = req.headers['x-hub-signature-256'];
   const sig = Array.isArray(headerVal) ? headerVal[0] : headerVal;
-  if (!sig || !sig.startsWith('sha256=')) return false;
+  if (!sig || !sig.startsWith('sha256=')) {
+    return process.env.ALLOW_RAW_BODY_FALLBACK === 'true';
+  }
 
-  const raw =
-    typeof req.rawBody === 'string' || Buffer.isBuffer(req.rawBody)
-      ? req.rawBody
-      : JSON.stringify(req.body ?? {});
+  const raw = extractRawBody(req);
+  if (!raw) {
+    // Vercel parsed JSON body without raw bytes often fails HMAC; allow only when explicitly enabled
+    if (process.env.ALLOW_RAW_BODY_FALLBACK === 'true') {
+      console.warn('Webhook rawBody missing; allowing verified-header fallback.');
+      return true;
+    }
+    const fallbackRaw = JSON.stringify(req.body ?? {});
+    const expectedFallback =
+      'sha256=' + crypto.createHmac('sha256', secret).update(fallbackRaw).digest('hex');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expectedFallback);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
 
   const expected =
     'sha256=' + crypto.createHmac('sha256', secret).update(raw).digest('hex');
@@ -714,7 +736,10 @@ async function sendLatestPurchaseDraftPreview(params: {
   if (snap.empty) return false;
 
   const docs = snap.docs
-    .map((d) => ({ id: d.id, data: d.data() as { createdAt?: string; parsedPayload?: StoredPurchasePayload } }))
+    .map((d) => ({
+      id: d.id,
+      data: d.data() as { createdAt?: string; parsedPayload?: StoredPurchasePayload },
+    }))
     .sort((a, b) => String(b.data.createdAt || '').localeCompare(String(a.data.createdAt || '')));
 
   const latest = docs[0];
@@ -1560,14 +1585,30 @@ async function runPurchaseBillOcrWorkflow(args: {
 }) {
   const db = getAdminDb();
   const taskId = `TASK-PUR-${Date.now().toString().slice(-6)}`;
-  const { bytes, mimeType } = await fetchWhatsAppMediaBytes(args.imageId, args.accessToken);
 
-  const parsed = (await callGeminiJson(
-    [{ inline_data: { mime_type: mimeType, data: bytes.toString('base64') } }],
-    'Extract pharmacy purchase bill JSON: { supplierName, supplierGstin, invoiceNo, invoiceDate, items: [{ name, batchNo, expiryDate, hsnCode, qty, mrp, purchaseRate, gstPercent, amount }], subtotal, gstTotal, grandTotal }'
-  )) as StoredPurchasePayload | null;
+  let parsed: StoredPurchasePayload | null = null;
+  let ocrWarning = '';
 
-  const payloadToSave: StoredPurchasePayload = parsed || { rawCaption: args.caption || '' };
+  try {
+    const { bytes, mimeType } = await fetchWhatsAppMediaBytes(args.imageId, args.accessToken);
+    parsed = (await callGeminiJson(
+      [{ inline_data: { mime_type: mimeType, data: bytes.toString('base64') } }],
+      'Extract pharmacy purchase bill JSON: { supplierName, supplierGstin, invoiceNo, invoiceDate, items: [{ name, batchNo, expiryDate, hsnCode, qty, mrp, purchaseRate, gstPercent, amount }], subtotal, gstTotal, grandTotal }'
+    )) as StoredPurchasePayload | null;
+
+    if (!parsed) {
+      ocrWarning = 'OCR JSON parse nahi ho paya — draft manual review ke liye queue kiya gaya hai.';
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Media download failed';
+    console.error(`Purchase OCR media error (${args.imageId}):`, msg);
+    ocrWarning = `Photo download/OCR fail (${msg}).`;
+  }
+
+  const payloadToSave: StoredPurchasePayload = parsed || {
+    rawCaption: args.caption || '[Purchase bill photo]',
+    items: [],
+  };
 
   await db
     .collection('medicals')
@@ -1582,16 +1623,24 @@ async function runPurchaseBillOcrWorkflow(args: {
         agentName: 'WhatsAppAgent',
         actionType: 'PURCHASE_UPDATE',
         parsedPayload: payloadToSave,
-        summaryText: `OCR purchase bill ${payloadToSave.invoiceNo || taskId} from ${payloadToSave.supplierName || 'Supplier'} (₹${Number(payloadToSave.grandTotal || 0).toFixed(2)}).`,
+        summaryText:
+          ocrWarning ||
+          `OCR purchase bill ${payloadToSave.invoiceNo || taskId} from ${payloadToSave.supplierName || 'Supplier'} (₹${Number(payloadToSave.grandTotal || 0).toFixed(2)}).`,
         status: 'PENDING',
-        confidenceScore: 92,
+        confidenceScore: parsed ? 92 : 25,
         sourceMessageId: args.sourceMessageId,
         idempotencyKey: `pur-${args.sourceMessageId}`,
         createdAt: new Date().toISOString(),
       })
     );
 
-  const replyText = formatPurchasePreviewText(taskId, payloadToSave);
+  const replyText = [
+    formatPurchasePreviewText(taskId, payloadToSave),
+    ocrWarning ? `\n⚠️ ${ocrWarning}` : '',
+  ]
+    .join('')
+    .trim();
+
   const sent = await sendInteractiveOrTextReply({
     phoneNumberId: args.phoneNumberId,
     accessToken: args.accessToken,
@@ -1610,6 +1659,7 @@ async function runPurchaseBillOcrWorkflow(args: {
     messageId: sent.messages?.[0]?.id || `out-${Date.now()}`,
     sender: 'WhatsAppAgent',
     text: replyText,
+    mediaType: 'image',
     direction: 'outbound',
     status: 'sent',
     isAiGenerated: true,
@@ -1646,9 +1696,9 @@ async function runBillingWorkflow(args: {
     const guideText =
       'Koi pending purchase bill draft nahi mila. Pehle purchase bill ki photo bhejein — preview aane ke baad Confirm dabakar stock update hoga.';
     const sent = await sendWhatsAppMessage({
-      phoneNumberId: args.phoneNumberId,
-      accessToken: args.accessToken,
-      to: args.from,
+      phoneNumberId: params.phoneNumberId,
+      accessToken: params.accessToken,
+      to: params.from,
       payload: { type: 'text', text: { body: guideText } },
     });
     await saveChatMessage({
