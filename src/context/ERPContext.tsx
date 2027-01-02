@@ -146,6 +146,37 @@ function normalizeAllowedList(list: AllowedWhatsAppNumber[] | undefined): Allowe
   return Array.from(byPhone.values());
 }
 
+function applyAllowedRoleToChats(
+  chats: WhatsAppChat[],
+  allowedList: AllowedWhatsAppNumber[]
+): WhatsAppChat[] {
+  const allowedByPhone = new Map<string, AllowedWhatsAppNumber>();
+  for (const entry of normalizeAllowedList(allowedList)) {
+    if (entry.active !== false) {
+      allowedByPhone.set(normalizePhone(entry.phone), entry);
+    }
+  }
+
+  return chats.map((c) => {
+    const phone = normalizePhone(c.contactPhone);
+    const allowedEntry = allowedByPhone.get(phone);
+    if (allowedEntry) {
+      return {
+        ...c,
+        isAllowedStaff: true,
+        isPatient: false,
+        staffRole: allowedEntry.role,
+      };
+    }
+    return {
+      ...c,
+      isAllowedStaff: false,
+      isPatient: true,
+      staffRole: undefined,
+    };
+  });
+}
+
 function normalizeGstPercent(value: unknown): MedicineItem['gstPercent'] {
   const n = Number(value);
   if (n === 5 || n === 12 || n === 18) return n;
@@ -157,12 +188,14 @@ function loadDataset(medicalId: string): TenantDataset {
     const raw = localStorage.getItem(`${STORAGE_PREFIX}${medicalId}`);
     if (raw) {
       const parsed = JSON.parse(raw) as TenantDataset;
+      const normalizedAllowed = normalizeAllowedList(parsed.tenant?.allowedWhatsAppNumbers);
       return {
         ...parsed,
         tenant: {
           ...parsed.tenant,
-          allowedWhatsAppNumbers: normalizeAllowedList(parsed.tenant?.allowedWhatsAppNumbers),
+          allowedWhatsAppNumbers: normalizedAllowed,
         },
+        chats: applyAllowedRoleToChats(parsed.chats || [], normalizedAllowed),
       };
     }
   } catch {
@@ -452,7 +485,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         agentSettings: nextTenant.agentSettings,
       };
       lastSyncedTenantKeyRef.current = JSON.stringify(payload);
-      pendingTenantWriteUntilRef.current = Date.now() + 4000;
+      pendingTenantWriteUntilRef.current = Date.now() + 6000;
       skipNextMirrorRef.current = true;
 
       setDoc(
@@ -481,7 +514,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (lastSyncedTenantKeyRef.current === tenantSyncKey) return;
     lastSyncedTenantKeyRef.current = tenantSyncKey;
-    pendingTenantWriteUntilRef.current = Date.now() + 4000;
+    pendingTenantWriteUntilRef.current = Date.now() + 6000;
 
     const rootRef = doc(db, 'medicals', medicalId);
     setDoc(
@@ -543,8 +576,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           lastSyncedTenantKeyRef.current = incomingKey;
           setDataset((prev) => {
             const localAllowed = normalizeAllowedList(prev.tenant.allowedWhatsAppNumbers);
-            const mergedAllowed =
-              remoteAllowed.length > 0 ? remoteAllowed : localAllowed;
+            const mergedAllowed = remoteAllowed.length > 0 ? remoteAllowed : localAllowed;
 
             return {
               ...prev,
@@ -558,6 +590,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   ? { ...prev.tenant.agentSettings, ...data.agentSettings }
                   : prev.tenant.agentSettings,
               },
+              chats: applyAllowedRoleToChats(prev.chats, mergedAllowed),
             };
           });
           setFirestoreSynced(true);
@@ -623,6 +656,15 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (snap) => {
           if (snap.empty || snap.metadata.hasPendingWrites) return;
 
+          const allowedMap = new Map<string, AllowedWhatsAppNumber>();
+          for (const entry of normalizeAllowedList(
+            datasetRef.current.tenant.allowedWhatsAppNumbers
+          )) {
+            if (entry.active !== false) {
+              allowedMap.set(normalizePhone(entry.phone), entry);
+            }
+          }
+
           const activePhones = new Set<string>();
           const remoteChats: WhatsAppChat[] = snap.docs.map((d) => {
             const raw = d.data() as Partial<WhatsAppChat> & { staffRole?: 'OWNER' | 'STAFF' | null };
@@ -655,19 +697,19 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               messageUnsubs.set(phone, unsubMsg);
             }
 
-            const isAllowedStaff = Boolean(raw.isAllowedStaff);
-            const isPatient =
-              typeof raw.isPatient === 'boolean' ? raw.isPatient : !isAllowedStaff;
+            const allowedEntry = allowedMap.get(phone);
+            const isAllowedStaff = Boolean(allowedEntry);
+            const isPatient = !isAllowedStaff;
 
             return {
               contactPhone: phone,
-              contactName: raw.contactName || phone,
+              contactName: raw.contactName || allowedEntry?.name || phone,
               lastMessage: raw.lastMessage || '',
               lastTimestamp: raw.lastTimestamp || new Date().toISOString(),
               unreadCount: Number(raw.unreadCount) || 0,
               isPatient,
               isAllowedStaff,
-              staffRole: raw.staffRole || (isAllowedStaff ? 'STAFF' : undefined),
+              staffRole: allowedEntry?.role,
               aiPaused: Boolean(raw.aiPaused),
               messages: [],
             } as WhatsAppChat;
@@ -681,6 +723,7 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
 
           setDataset((prev) => {
+            const currentAllowed = normalizeAllowedList(prev.tenant.allowedWhatsAppNumbers);
             const existingByPhone = new Map(
               prev.chats.map((c) => [normalizePhone(c.contactPhone), c])
             );
@@ -696,7 +739,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 mergedChats.push(old);
               }
             }
-            return { ...prev, chats: mergedChats };
+            return {
+              ...prev,
+              chats: applyAllowedRoleToChats(mergedChats, currentAllowed),
+            };
           });
           setFirestoreSynced(true);
         },
@@ -1676,12 +1722,14 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const updateTenant = useCallback((updater: (prev: MedicalTenant) => MedicalTenant) => {
     setDataset((prev) => {
       const nextTenant = updater(prev.tenant);
+      const cleanAllowed = normalizeAllowedList(nextTenant.allowedWhatsAppNumbers);
       return {
         ...prev,
         tenant: {
           ...nextTenant,
-          allowedWhatsAppNumbers: normalizeAllowedList(nextTenant.allowedWhatsAppNumbers),
+          allowedWhatsAppNumbers: cleanAllowed,
         },
+        chats: applyAllowedRoleToChats(prev.chats, cleanAllowed),
       };
     });
   }, []);
@@ -1709,21 +1757,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
         syncTenantToFirestore(nextTenant);
 
-        const nextChats = prev.chats.map((c) =>
-          normalizePhone(c.contactPhone) === normalizedEntry.phone
-            ? {
-                ...c,
-                isAllowedStaff: true,
-                isPatient: false,
-                staffRole: normalizedEntry.role,
-              }
-            : c
-        );
-
         return {
           ...prev,
           tenant: nextTenant,
-          chats: nextChats,
+          chats: applyAllowedRoleToChats(prev.chats, nextAllowed),
         };
       });
 
@@ -1749,21 +1786,10 @@ export const ERPProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
         syncTenantToFirestore(nextTenant);
 
-        const nextChats = prev.chats.map((c) =>
-          normalizePhone(c.contactPhone) === target
-            ? {
-                ...c,
-                isAllowedStaff: false,
-                isPatient: true,
-                staffRole: undefined,
-              }
-            : c
-        );
-
         return {
           ...prev,
           tenant: nextTenant,
-          chats: nextChats,
+          chats: applyAllowedRoleToChats(prev.chats, nextAllowed),
         };
       });
     },
