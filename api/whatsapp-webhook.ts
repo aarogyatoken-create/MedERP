@@ -58,9 +58,24 @@ interface AllowedNumberEntry {
   active?: boolean;
 }
 
+interface ParsedBillDraft {
+  patientName?: string;
+  patientPhone?: string;
+  doctorName?: string;
+  paymentMode?: 'CASH' | 'UPI' | 'CARD' | 'CREDIT';
+  refillCourseLabel?: string;
+  items?: Array<{
+    name: string;
+    qty: number;
+    isChronic?: boolean;
+    courseDays?: number;
+  }>;
+}
+
 const GRAPH_VERSION = process.env.WHATSAPP_CLOUD_API_VERSION || 'v21.0';
 const VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || 'medagent_sai_verify_2027';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
+const APP_BASE_URL = (process.env.APP_BASE_URL || 'https://med-erp-jet.vercel.app').replace(/\/+$/, '');
 
 function normalizePhone(phone: string): string {
   return phone.replace(/\D/g, '');
@@ -310,7 +325,7 @@ async function saveChatMessage(params: {
   isAiGenerated?: boolean;
   agentName?: string;
   incrementUnread?: boolean;
-}) {
+}): Promise<boolean> {
   const db = getAdminDb();
   const phone = normalizePhone(params.contactPhone);
   const now = new Date().toISOString();
@@ -319,6 +334,10 @@ async function saveChatMessage(params: {
     .doc(params.medicalId)
     .collection('whatsapp_chats')
     .doc(phone);
+
+  const msgRef = chatRef.collection('messages').doc(params.messageId);
+  const existingMsgSnap = await msgRef.get();
+  const isDuplicateInbound = params.direction === 'inbound' && existingMsgSnap.exists;
 
   const existingSnap = await chatRef.get();
   const existingName = existingSnap.exists
@@ -334,12 +353,13 @@ async function saveChatMessage(params: {
       isAllowedStaff: params.isAllowedStaff,
       staffRole: params.staffRole ?? null,
       isPatient: !params.isAllowedStaff,
-      unreadCount: params.incrementUnread ? FieldValue.increment(1) : 0,
+      unreadCount:
+        params.incrementUnread && !isDuplicateInbound ? FieldValue.increment(1) : FieldValue.increment(0),
     },
     { merge: true }
   );
 
-  await chatRef.collection('messages').doc(params.messageId).set(
+  await msgRef.set(
     {
       id: params.messageId,
       sender: params.sender,
@@ -353,6 +373,8 @@ async function saveChatMessage(params: {
     },
     { merge: true }
   );
+
+  return isDuplicateInbound;
 }
 
 function formatInventoryMatches(
@@ -405,12 +427,147 @@ async function lookupInventoryStock(medicalId: string, rawQuery: string): Promis
   return formatInventoryMatches(items, rawQuery, medicalId);
 }
 
+async function createPendingBillDraft(params: {
+  medicalId: string;
+  from: string;
+  contactName?: string;
+  transcriptOrText: string;
+  sourceMessageId: string;
+  phoneNumberId: string;
+  accessToken: string;
+  staffRole: StaffRole;
+}) {
+  const db = getAdminDb();
+  const invSnap = await db.collection('medicals').doc(params.medicalId).collection('inventory').get();
+  const inventory = invSnap.docs.map((d) => ({
+    id: d.id,
+    ...(d.data() as Record<string, unknown>),
+  }));
+
+  const extracted = (await callGeminiJson(
+    [],
+    `Extract pharmacy sale bill JSON from text: "${params.transcriptOrText}". Schema: { "patientName": string, "patientPhone": string, "doctorName"?: string, "paymentMode": "CASH"|"UPI"|"CARD"|"CREDIT", "refillCourseLabel"?: string, "items": [{ "name": string, "qty": number, "isChronic"?: boolean, "courseDays"?: number }] }`
+  )) as ParsedBillDraft | null;
+
+  const matchedItems = (extracted?.items || []).map((rawItem) => {
+    const targetName = String(rawItem.name || '').toLowerCase();
+    const hit = inventory.find((m) =>
+      String(m.name || '')
+        .toLowerCase()
+        .includes(targetName.split(' ')[0] || '')
+    );
+    return {
+      medicineId: hit ? String(hit.id) : `custom-${Date.now()}`,
+      name: hit ? String(hit.name) : rawItem.name,
+      qty: Math.max(1, Number(rawItem.qty) || 1),
+      sellingRate: hit ? Number(hit.sellingRate ?? hit.mrp ?? 0) : 0,
+      gstPercent: hit ? Number(hit.gstPercent ?? 0) : 0,
+      isChronic: Boolean(rawItem.isChronic || hit?.isChronic),
+      courseDays: Number(rawItem.courseDays || hit?.defaultCourseDays || 0) || undefined,
+    };
+  });
+
+  const subtotal = matchedItems.reduce((sum, it) => sum + it.sellingRate * it.qty, 0);
+  const gstTotal = matchedItems.reduce(
+    (sum, it) => sum + (it.sellingRate * it.qty * it.gstPercent) / 100,
+    0
+  );
+  const grandTotal = Number((subtotal + gstTotal).toFixed(2));
+
+  const taskId = `TASK-BILL-${Date.now().toString().slice(-6)}`;
+  const parsedPayload = {
+    patientName: extracted?.patientName || 'Walk-in Patient',
+    patientPhone: normalizePhone(extracted?.patientPhone || ''),
+    doctorName: extracted?.doctorName,
+    paymentMode: extracted?.paymentMode || 'CASH',
+    refillCourseLabel: extracted?.refillCourseLabel,
+    items: matchedItems,
+    subtotal: Number(subtotal.toFixed(2)),
+    gstTotal: Number(gstTotal.toFixed(2)),
+    grandTotal,
+    rawTranscript: params.transcriptOrText,
+    pdfPreviewUrl: `${APP_BASE_URL}/billing?draft=${encodeURIComponent(taskId)}`,
+  };
+
+  await db
+    .collection('medicals')
+    .doc(params.medicalId)
+    .collection('pending_confirmations')
+    .doc(taskId)
+    .set({
+      id: taskId,
+      requestedByPhone: normalizePhone(params.from),
+      requestedByName: params.contactName || params.from,
+      agentName: 'BillingAgent',
+      actionType: 'BILL_CREATE',
+      parsedPayload,
+      summaryText: `Bill draft for ${parsedPayload.patientName} (${matchedItems.length} item(s), ₹${grandTotal.toFixed(2)}).`,
+      status: 'PENDING',
+      confidenceScore: matchedItems.length ? 90 : 60,
+      sourceMessageId: params.sourceMessageId,
+      idempotencyKey: `bill-${params.sourceMessageId}`,
+      createdAt: new Date().toISOString(),
+    });
+
+  const linesText = matchedItems.length
+    ? matchedItems
+        .map(
+          (it, idx) =>
+            `${idx + 1}. ${it.name} × ${it.qty}${it.sellingRate ? ` (₹${(it.sellingRate * it.qty).toFixed(2)})` : ''}`
+        )
+        .join('\n')
+    : params.transcriptOrText;
+
+  const replyText = [
+    `🧾 *Bill Draft Ready (${taskId})*`,
+    `Patient: *${parsedPayload.patientName}*${parsedPayload.patientPhone ? ` (${parsedPayload.patientPhone})` : ''}`,
+    `Mode: ${parsedPayload.paymentMode} | Est. Total: ₹${grandTotal.toFixed(2)}`,
+    linesText,
+    `PDF / Print Preview: ${parsedPayload.pdfPreviewUrl}`,
+  ].join('\n');
+
+  const sent = await sendWhatsAppMessage({
+    phoneNumberId: params.phoneNumberId,
+    accessToken: params.accessToken,
+    to: params.from,
+    payload: {
+      type: 'interactive',
+      interactive: {
+        type: 'button',
+        body: { text: replyText.slice(0, 980) },
+        action: {
+          buttons: [
+            { type: 'reply', reply: { id: `CONFIRM_TASK:${taskId}`, title: 'Confirm & Bill' } },
+            { type: 'reply', reply: { id: `REJECT_TASK:${taskId}`, title: 'Reject' } },
+          ],
+        },
+      },
+    },
+  });
+
+  await saveChatMessage({
+    medicalId: params.medicalId,
+    contactPhone: params.from,
+    contactName: params.contactName,
+    isAllowedStaff: true,
+    staffRole: params.staffRole,
+    messageId: sent.messages?.[0]?.id || `out-${Date.now()}`,
+    sender: 'BillingAgent',
+    text: replyText,
+    direction: 'outbound',
+    status: 'sent',
+    isAiGenerated: true,
+    agentName: 'BillingAgent',
+  });
+}
+
 async function runPurchaseBillOcrWorkflow(args: {
   medicalId: string;
   from: string;
   contactName?: string;
   staffRole: StaffRole;
   imageId: string;
+  sourceMessageId: string;
   caption?: string;
   phoneNumberId: string;
   accessToken: string;
@@ -438,6 +595,9 @@ async function runPurchaseBillOcrWorkflow(args: {
       parsedPayload: parsed || { rawCaption: args.caption || '' },
       summaryText: `OCR purchase bill queued (${args.caption || 'photo'}). Awaiting confirmation.`,
       status: 'PENDING',
+      confidenceScore: 92,
+      sourceMessageId: args.sourceMessageId,
+      idempotencyKey: `pur-${args.sourceMessageId}`,
       createdAt: new Date().toISOString(),
     });
 
@@ -483,18 +643,33 @@ async function runBillingWorkflow(args: {
   contactName?: string;
   staffRole: StaffRole;
   transcriptOrText: string;
+  sourceMessageId: string;
   phoneNumberId: string;
   accessToken: string;
 }) {
-  const isStockQuery = /\b(stock|qty|quantity|available|batch|expiry|exp)\b/i.test(
-    args.transcriptOrText
-  );
+  const text = args.transcriptOrText.trim();
+  const isBillCommand = /\b(bill|invoice|banao|banaye|qty|pcs|patient)\b/i.test(text);
+  const isStockQuery = /\b(stock|qty|quantity|available|batch|expiry|exp)\b/i.test(text);
+
+  if (isBillCommand && !isStockQuery) {
+    await createPendingBillDraft({
+      medicalId: args.medicalId,
+      from: args.from,
+      contactName: args.contactName,
+      transcriptOrText: text,
+      sourceMessageId: args.sourceMessageId,
+      phoneNumberId: args.phoneNumberId,
+      accessToken: args.accessToken,
+      staffRole: args.staffRole,
+    });
+    return;
+  }
 
   const replyText = isStockQuery
-    ? await lookupInventoryStock(args.medicalId, args.transcriptOrText)
+    ? await lookupInventoryStock(args.medicalId, text)
     : (await callGeminiText(
-        `You are MedAgent ERP WhatsApp assistant for pharmacy ${args.medicalId}. Reply briefly and helpfully in Hinglish/English to ${args.staffRole}: "${args.transcriptOrText}"`
-      )) || `BillingAgent received: "${args.transcriptOrText}". Logged for ${args.medicalId}.`;
+        `You are MedAgent ERP WhatsApp assistant for pharmacy ${args.medicalId}. Reply briefly and helpfully in Hinglish/English to ${args.staffRole}: "${text}"`
+      )) || `BillingAgent received: "${text}". Logged for ${args.medicalId}.`;
 
   const sent = await sendWhatsAppMessage({
     phoneNumberId: args.phoneNumberId,
@@ -581,7 +756,7 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
                     ? '[Voice note]'
                     : msg.interactive?.button_reply?.title || '[Interactive reply]';
 
-            await saveChatMessage({
+            const isDuplicate = await saveChatMessage({
               medicalId,
               contactPhone: senderPhone,
               contactName,
@@ -598,6 +773,8 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
                   : 'text',
               incrementUnread: true,
             });
+
+            if (isDuplicate) continue;
 
             if (msg.type === 'interactive' && msg.interactive?.button_reply && isAllowedStaff) {
               const replyId = msg.interactive.button_reply.id;
@@ -629,6 +806,7 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
                 contactName,
                 staffRole,
                 imageId: msg.image.id,
+                sourceMessageId: msg.id,
                 caption: msg.image.caption,
                 phoneNumberId,
                 accessToken,
@@ -650,6 +828,7 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
                 contactName,
                 staffRole,
                 transcriptOrText: transcript,
+                sourceMessageId: msg.id,
                 phoneNumberId,
                 accessToken,
               });
@@ -660,6 +839,7 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
                 contactName,
                 staffRole,
                 transcriptOrText: msg.text.body,
+                sourceMessageId: msg.id,
                 phoneNumberId,
                 accessToken,
               });
