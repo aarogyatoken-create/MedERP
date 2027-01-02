@@ -9,6 +9,7 @@ import {
   Plus,
   Printer,
   RefreshCcw,
+  RotateCcw,
   ShieldCheck,
   Store,
   Trash2,
@@ -18,22 +19,7 @@ import {
 import { useERP } from '../context/ERPContext';
 import { isFirebaseConfigured } from '../lib/firebase';
 import { syncLocalDatasetToFirestore } from '../lib/syncLocalToFirestore';
-import type { PrinterType, StaffRole } from '../types/erp';
-
-interface InvoiceFormatConfig {
-  layoutPreset: PrinterType;
-  accentColor: string;
-  headerNote: string;
-  footerNote: string;
-  showGstSplit: boolean;
-  showHsn: boolean;
-  showBatch: boolean;
-  showExpiry: boolean;
-  showMrp: boolean;
-  showRefillNote: boolean;
-  referenceSampleName?: string;
-  customLogoDataUrl?: string;
-}
+import type { InvoiceFormatConfig, PrinterType, StaffRole } from '../types/erp';
 
 const DEFAULT_INVOICE_FORMAT: InvoiceFormatConfig = {
   layoutPreset: 'A4',
@@ -60,8 +46,7 @@ export const SettingsPage: React.FC = () => {
   } = useERP();
 
   const { tenant } = dataset;
-  const rawFormat = (tenant as unknown as { invoiceTemplate?: Partial<InvoiceFormatConfig> })
-    .invoiceTemplate;
+  const rawFormat = tenant.invoiceTemplate;
   const invoiceFormat: InvoiceFormatConfig = {
     ...DEFAULT_INVOICE_FORMAT,
     ...rawFormat,
@@ -88,10 +73,9 @@ export const SettingsPage: React.FC = () => {
 
   const updateInvoiceFormat = (updater: (prev: InvoiceFormatConfig) => InvoiceFormatConfig) => {
     updateTenant((prev) => {
-      const current = {
+      const current: InvoiceFormatConfig = {
         ...DEFAULT_INVOICE_FORMAT,
-        ...((prev as unknown as { invoiceTemplate?: Partial<InvoiceFormatConfig> })
-          .invoiceTemplate || {}),
+        ...prev.invoiceTemplate,
         layoutPreset: prev.profile.printerType,
       };
       const next = updater(current);
@@ -103,7 +87,7 @@ export const SettingsPage: React.FC = () => {
           logoUrl: next.customLogoDataUrl ?? prev.profile.logoUrl,
         },
         invoiceTemplate: next,
-      } as typeof prev;
+      };
     });
   };
 
@@ -234,6 +218,14 @@ export const SettingsPage: React.FC = () => {
     };
     reader.readAsDataURL(file);
     e.target.value = '';
+  };
+
+  const handleResetFormat = () => {
+    updateInvoiceFormat(() => ({
+      ...DEFAULT_INVOICE_FORMAT,
+      layoutPreset: tenant.profile.printerType,
+    }));
+    pushToast({ title: 'Invoice format reset to default', tone: 'info' });
   };
 
   const handleAddStaff = (e: React.FormEvent) => {
@@ -588,6 +580,14 @@ export const SettingsPage: React.FC = () => {
               className="flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
               Logo
+            </button>
+            <button
+              type="button"
+              onClick={handleResetFormat}
+              className="flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Reset Format
             </button>
           </div>
         </div>
