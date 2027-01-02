@@ -105,6 +105,32 @@ interface StoredStockAdjustPayload {
   reason: string;
 }
 
+interface ParsedPurchaseItem {
+  name?: string;
+  salt?: string;
+  batchNo?: string;
+  expiryDate?: string;
+  hsnCode?: string;
+  qty?: number;
+  mrp?: number;
+  purchaseRate?: number;
+  gstPercent?: number;
+  amount?: number;
+}
+
+interface StoredPurchasePayload {
+  supplierName?: string;
+  supplierGstin?: string;
+  supplierPhone?: string;
+  invoiceNo?: string;
+  invoiceDate?: string;
+  rawCaption?: string;
+  items?: ParsedPurchaseItem[];
+  subtotal?: number;
+  gstTotal?: number;
+  grandTotal?: number;
+}
+
 const GRAPH_VERSION = process.env.WHATSAPP_CLOUD_API_VERSION || 'v21.0';
 const VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || 'medagent_sai_verify_2027';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
@@ -480,6 +506,12 @@ function isExpiryReportQuery(text: string): boolean {
   return /\b(expiry\s*list|near\s*expiry|expiring|expired|exp\s*list|expire)\b/i.test(text);
 }
 
+function isPurchaseStockUpdateIntent(text: string): boolean {
+  return /\b(upadate|update|change|sync|post)\s*(?:stock|inventory)?\b.*?\b(bill|invoice|anusar|hisab|purchase)\b|\b(bill|invoice|purchase)\b.*?\b(upadate|update|change|sync|stock)\b|\b(upadate|update)\s*stock\b/i.test(
+    text
+  );
+}
+
 function parseStockAdjustCommand(
   text: string
 ): { queryName: string; delta: number; reason: string } | null {
@@ -489,7 +521,7 @@ function parseStockAdjustCommand(
   if (!m) return null;
 
   const rawName = m[1]
-    .replace(/\b(stock|inventory|update|adjust|set|karo|krdo|please|banao|bill)\b/gi, ' ')
+    .replace(/\b(stock|inventory|update|upadate|adjust|set|karo|krdo|please|banao|bill)\b/gi, ' ')
     .trim();
   if (!rawName || rawName.length < 2) return null;
 
@@ -509,6 +541,34 @@ function parseStockAdjustCommand(
     delta,
     reason: delta > 0 ? 'WhatsApp stock restock' : 'WhatsApp stock adjustment',
   };
+}
+
+function formatPurchasePreviewText(taskId: string, parsed: StoredPurchasePayload): string {
+  const items = Array.isArray(parsed.items) ? parsed.items : [];
+  const itemLines = items.slice(0, 12).map((it, idx) => {
+    const name = String(it.name || `Item ${idx + 1}`);
+    const qty = Math.max(0, Number(it.qty || 0));
+    const rate = Number(it.purchaseRate ?? it.mrp ?? 0);
+    const amt = Number(it.amount ?? qty * rate);
+    const batch = it.batchNo ? `B:${it.batchNo}` : '';
+    const exp = it.expiryDate ? `Exp:${String(it.expiryDate).slice(0, 7)}` : '';
+    const meta = [batch, exp].filter(Boolean).join(' | ');
+    return `${idx + 1}. *${name}* × +${qty} @ ₹${rate.toFixed(2)} = ₹${amt.toFixed(2)}${meta ? ` (${meta})` : ''}`;
+  });
+
+  const subtotal = Number(parsed.subtotal ?? 0);
+  const gstTotal = Number(parsed.gstTotal ?? 0);
+  const grandTotal = Number(parsed.grandTotal ?? subtotal + gstTotal);
+
+  return [
+    `🧾 *Purchase Bill Preview (${taskId})*`,
+    `Supplier: *${parsed.supplierName || 'Unknown Supplier'}*${parsed.supplierGstin ? ` (${parsed.supplierGstin})` : ''}`,
+    `Invoice: *${parsed.invoiceNo || '-'}* | Date: ${parsed.invoiceDate || '-'}`,
+    itemLines.length ? itemLines.join('\n') : parsed.rawCaption || 'Items extracted from photo.',
+    `Subtotal: ₹${subtotal.toFixed(2)} | GST: ₹${gstTotal.toFixed(2)}`,
+    `Grand Total: *₹${grandTotal.toFixed(2)}*`,
+    `Confirm to add stock & credit supplier ledger.`,
+  ].join('\n');
 }
 
 function formatLowStockReport(
@@ -572,10 +632,7 @@ function formatExpiryReport(
     return `${idx + 1}. *${name}* — Exp: *${exp}* (Qty: ${qty}, Batch: ${String(m.batchNo || '-')})`;
   });
 
-  return [
-    `⏳ *Expiry Alert (<= 90 days, ${medicalId})*`,
-    ...lines,
-  ].join('\n');
+  return [`⏳ *Expiry Alert (<= 90 days, ${medicalId})*`, ...lines].join('\n');
 }
 
 function formatInventoryMatches(
@@ -634,6 +691,58 @@ async function lookupInventoryStock(medicalId: string, rawQuery: string): Promis
     return formatExpiryReport(items, medicalId);
   }
   return formatInventoryMatches(items, rawQuery, medicalId);
+}
+
+async function sendLatestPurchaseDraftPreview(params: {
+  medicalId: string;
+  from: string;
+  contactName?: string;
+  staffRole: StaffRole;
+  phoneNumberId: string;
+  accessToken: string;
+}): Promise<boolean> {
+  const db = getAdminDb();
+  const snap = await db
+    .collection('medicals')
+    .doc(params.medicalId)
+    .collection('pending_confirmations')
+    .where('actionType', '==', 'PURCHASE_UPDATE')
+    .where('status', '==', 'PENDING')
+    .limit(10)
+    .get();
+
+  if (snap.empty) return false;
+
+  const docs = snap.docs
+    .map((d) => ({ id: d.id, data: d.data() as { createdAt?: string; parsedPayload?: StoredPurchasePayload } }))
+    .sort((a, b) => String(b.data.createdAt || '').localeCompare(String(a.data.createdAt || '')));
+
+  const latest = docs[0];
+  const previewText = formatPurchasePreviewText(latest.id, latest.data.parsedPayload || {});
+  const sent = await sendInteractiveOrTextReply({
+    phoneNumberId: params.phoneNumberId,
+    accessToken: params.accessToken,
+    to: params.from,
+    bodyText: previewText,
+    taskId: latest.id,
+    confirmTitle: 'Yes, Update DB',
+  });
+
+  await saveChatMessage({
+    medicalId: params.medicalId,
+    contactPhone: params.from,
+    contactName: params.contactName,
+    isAllowedStaff: true,
+    staffRole: params.staffRole,
+    messageId: sent.messages?.[0]?.id || `out-pur-prev-${Date.now()}`,
+    sender: 'WhatsAppAgent',
+    text: previewText,
+    direction: 'outbound',
+    status: 'sent',
+    isAiGenerated: true,
+    agentName: 'WhatsAppAgent',
+  });
+  return true;
 }
 
 function parseBillDraftFallback(rawText: string): ParsedBillDraft {
@@ -985,7 +1094,10 @@ async function commitConfirmedBillTask(params: {
     const taskData = taskSnap.data() as {
       status?: string;
       actionType?: string;
-      parsedPayload?: StoredBillDraftPayload | StoredStockAdjustPayload;
+      parsedPayload?:
+        | StoredBillDraftPayload
+        | StoredStockAdjustPayload
+        | StoredPurchasePayload;
       confirmedBillId?: string;
       confirmedBillNo?: string;
     };
@@ -1026,6 +1138,147 @@ async function commitConfirmedBillTask(params: {
         medicineName: stkPayload.medicineName || stkPayload.medicineId,
         delta: Number(stkPayload.delta || 0),
         nextQty,
+      };
+    }
+
+    if (taskData.actionType === 'PURCHASE_UPDATE') {
+      const purPayload = (taskData.parsedPayload || {}) as StoredPurchasePayload;
+      const purItems = Array.isArray(purPayload.items) ? purPayload.items : [];
+      const invSnap = await tx.get(medicalRef.collection('inventory'));
+      const invDocs = invSnap.docs.map((d) => ({
+        ref: d.ref,
+        id: d.id,
+        data: d.data() as Record<string, unknown>,
+      }));
+
+      const supplierName = purPayload.supplierName || 'Wholesale Supplier';
+      const supplierPhone = normalizePhone(purPayload.supplierPhone || '');
+      const invoiceNo = purPayload.invoiceNo || `PUR-${Date.now().toString().slice(-6)}`;
+      const billId = `bill-pur-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      let computedSubtotal = 0;
+      let computedGst = 0;
+      let updatedCount = 0;
+
+      const voucherItems = purItems.map((pIt, idx) => {
+        const name = String(pIt.name || `Item ${idx + 1}`);
+        const token = name.toLowerCase().split(/\s+/)[0] || '';
+        const qty = Math.max(0, Number(pIt.qty || 0));
+        const mrp = Number(pIt.mrp ?? pIt.purchaseRate ?? 0);
+        const purchaseRate = Number(pIt.purchaseRate ?? pIt.mrp ?? 0);
+        const gstPercent = Number(pIt.gstPercent ?? 12);
+        const amount = Number((pIt.amount ?? purchaseRate * qty).toFixed(2));
+        const gstAmount = Number(((amount * gstPercent) / 100).toFixed(2));
+        computedSubtotal += amount;
+        computedGst += gstAmount;
+
+        const invMatch = invDocs.find((d) =>
+          String(d.data.name || '')
+            .toLowerCase()
+            .includes(token)
+        );
+        if (invMatch && qty > 0) {
+          updatedCount += 1;
+          const curQty = Number(invMatch.data.stockQty ?? 0);
+          tx.update(invMatch.ref, {
+            stockQty: curQty + qty,
+            batchNo: pIt.batchNo || invMatch.data.batchNo || 'BATCH-01',
+            expiryDate: pIt.expiryDate || invMatch.data.expiryDate || '2028-12-31',
+            mrp: mrp || invMatch.data.mrp || 0,
+            purchaseRate: purchaseRate || invMatch.data.purchaseRate || 0,
+            updatedAt: now,
+          });
+        } else if (qty > 0) {
+          updatedCount += 1;
+          const newMedId = `med-${Date.now()}-${idx}`;
+          tx.set(medicalRef.collection('inventory').doc(newMedId), {
+            id: newMedId,
+            name,
+            salt: pIt.salt || 'Generic Formulation',
+            batchNo: pIt.batchNo || 'BATCH-01',
+            expiryDate: pIt.expiryDate || '2028-12-31',
+            hsnCode: pIt.hsnCode || '30049099',
+            mrp,
+            purchaseRate,
+            sellingRate: Number((mrp * 0.92).toFixed(2)),
+            gstPercent,
+            stockQty: qty,
+            reorderLevel: 15,
+            updatedAt: now,
+          });
+        }
+
+        return {
+          medicineId: invMatch ? invMatch.id : `pur-${idx}`,
+          name,
+          batchNo: pIt.batchNo || 'BATCH-01',
+          expiry: pIt.expiryDate || '2028-12-31',
+          hsnCode: pIt.hsnCode || '30049099',
+          qty,
+          mrp,
+          rate: purchaseRate,
+          gstPercent,
+          amount,
+          gstAmount,
+        };
+      });
+
+      const subtotal = Number((purPayload.subtotal ?? computedSubtotal).toFixed(2));
+      const gstTotal = Number((purPayload.gstTotal ?? computedGst).toFixed(2));
+      const grandTotal = Number((purPayload.grandTotal ?? subtotal + gstTotal).toFixed(2));
+
+      tx.set(
+        medicalRef.collection('bills').doc(billId),
+        stripUndefined({
+          id: billId,
+          billNo: invoiceNo,
+          type: 'PURCHASE',
+          patientName: supplierName,
+          patientPhone: supplierPhone,
+          items: voucherItems,
+          subtotal,
+          gstTotal,
+          grandTotal,
+          paymentMode: 'CREDIT',
+          createdByAgent: 'WhatsAppAgent',
+          sourceTaskId: params.taskId,
+          createdAt: now,
+        })
+      );
+
+      const supDocId = `sup-${supplierName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28)}`;
+      tx.set(
+        medicalRef.collection('ledgers').doc(supDocId),
+        {
+          id: supDocId,
+          partyName: supplierName,
+          type: 'SUPPLIER',
+          phone: supplierPhone,
+          gstin: purPayload.supplierGstin || null,
+          balance: FieldValue.increment(grandTotal),
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+
+      tx.set(
+        taskRef,
+        {
+          status: 'CONFIRMED',
+          resolvedBy: params.actorPhone,
+          resolvedAt: now,
+          confirmedBillId: billId,
+          confirmedBillNo: invoiceNo,
+        },
+        { merge: true }
+      );
+
+      return {
+        outcome: 'PURCHASE_UPDATED' as const,
+        invoiceNo,
+        supplierName,
+        updatedCount,
+        grandTotal,
       };
     }
 
@@ -1183,6 +1436,34 @@ async function commitConfirmedBillTask(params: {
     };
   });
 
+  if (result.outcome === 'PURCHASE_UPDATED' && params.phoneNumberId && params.accessToken) {
+    const purText = [
+      `✅ *Purchase Stock Updated (${result.invoiceNo})*`,
+      `Supplier: *${result.supplierName}*`,
+      `Items Updated: *${result.updatedCount}* | Ledger Credited: *₹${result.grandTotal.toFixed(2)}*`,
+    ].join('\n');
+    const sent = await sendWhatsAppMessage({
+      phoneNumberId: params.phoneNumberId,
+      accessToken: params.accessToken,
+      to: params.actorPhone,
+      payload: { type: 'text', text: { body: purText } },
+    });
+    await saveChatMessage({
+      medicalId: params.medicalId,
+      contactPhone: params.actorPhone,
+      isAllowedStaff: true,
+      staffRole: 'STAFF',
+      messageId: sent.messages?.[0]?.id || `out-pur-${Date.now()}`,
+      sender: 'StockAgent',
+      text: purText,
+      direction: 'outbound',
+      status: 'sent',
+      isAiGenerated: true,
+      agentName: 'StockAgent',
+    });
+    return;
+  }
+
   if (result.outcome === 'STOCK_UPDATED' && params.phoneNumberId && params.accessToken) {
     const stkText = `✅ Stock updated for *${result.medicineName}* (${result.delta >= 0 ? `+${result.delta}` : result.delta}). New Qty: *${result.nextQty}*.`;
     const sent = await sendWhatsAppMessage({
@@ -1281,10 +1562,12 @@ async function runPurchaseBillOcrWorkflow(args: {
   const taskId = `TASK-PUR-${Date.now().toString().slice(-6)}`;
   const { bytes, mimeType } = await fetchWhatsAppMediaBytes(args.imageId, args.accessToken);
 
-  const parsed = await callGeminiJson(
+  const parsed = (await callGeminiJson(
     [{ inline_data: { mime_type: mimeType, data: bytes.toString('base64') } }],
     'Extract pharmacy purchase bill JSON: { supplierName, supplierGstin, invoiceNo, invoiceDate, items: [{ name, batchNo, expiryDate, hsnCode, qty, mrp, purchaseRate, gstPercent, amount }], subtotal, gstTotal, grandTotal }'
-  );
+  )) as StoredPurchasePayload | null;
+
+  const payloadToSave: StoredPurchasePayload = parsed || { rawCaption: args.caption || '' };
 
   await db
     .collection('medicals')
@@ -1298,8 +1581,8 @@ async function runPurchaseBillOcrWorkflow(args: {
         requestedByName: args.contactName || args.from,
         agentName: 'WhatsAppAgent',
         actionType: 'PURCHASE_UPDATE',
-        parsedPayload: parsed || { rawCaption: args.caption || '' },
-        summaryText: `OCR purchase bill queued (${args.caption || 'photo'}). Awaiting confirmation.`,
+        parsedPayload: payloadToSave,
+        summaryText: `OCR purchase bill ${payloadToSave.invoiceNo || taskId} from ${payloadToSave.supplierName || 'Supplier'} (₹${Number(payloadToSave.grandTotal || 0).toFixed(2)}).`,
         status: 'PENDING',
         confidenceScore: 92,
         sourceMessageId: args.sourceMessageId,
@@ -1308,7 +1591,7 @@ async function runPurchaseBillOcrWorkflow(args: {
       })
     );
 
-  const replyText = `Purchase bill received (${taskId}). Confirm below to update StockAgent & LedgerAgent.`;
+  const replyText = formatPurchasePreviewText(taskId, payloadToSave);
   const sent = await sendInteractiveOrTextReply({
     phoneNumberId: args.phoneNumberId,
     accessToken: args.accessToken,
@@ -1348,6 +1631,42 @@ async function runBillingWorkflow(args: {
   const isStockReport = isLowStockReportQuery(text) || isExpiryReportQuery(text);
   const stockAdjust = parseStockAdjustCommand(text);
   const isStockQuery = /\b(stock|qty|quantity|available|batch|expiry|exp)\b/i.test(text);
+
+  if (isPurchaseStockUpdateIntent(text)) {
+    const shown = await sendLatestPurchaseDraftPreview({
+      medicalId: args.medicalId,
+      from: args.from,
+      contactName: args.contactName,
+      staffRole: args.staffRole,
+      phoneNumberId: args.phoneNumberId,
+      accessToken: args.accessToken,
+    });
+    if (shown) return;
+
+    const guideText =
+      'Koi pending purchase bill draft nahi mila. Pehle purchase bill ki photo bhejein — preview aane ke baad Confirm dabakar stock update hoga.';
+    const sent = await sendWhatsAppMessage({
+      phoneNumberId: args.phoneNumberId,
+      accessToken: args.accessToken,
+      to: args.from,
+      payload: { type: 'text', text: { body: guideText } },
+    });
+    await saveChatMessage({
+      medicalId: args.medicalId,
+      contactPhone: args.from,
+      contactName: args.contactName,
+      isAllowedStaff: true,
+      staffRole: args.staffRole,
+      messageId: sent.messages?.[0]?.id || `out-pur-guide-${Date.now()}`,
+      sender: 'StockAgent',
+      text: guideText,
+      direction: 'outbound',
+      status: 'sent',
+      isAiGenerated: true,
+      agentName: 'StockAgent',
+    });
+    return;
+  }
 
   if (isStockReport) {
     const replyText = await lookupInventoryStock(args.medicalId, text);
