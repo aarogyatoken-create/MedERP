@@ -61,12 +61,28 @@ export interface AgentSettings {
   geminiModel: string;
 }
 
+export interface InvoiceFormatConfig {
+  layoutPreset: PrinterType;
+  accentColor: string;
+  headerNote: string;
+  footerNote: string;
+  showGstSplit: boolean;
+  showHsn: boolean;
+  showBatch: boolean;
+  showExpiry: boolean;
+  showMrp: boolean;
+  showRefillNote: boolean;
+  referenceSampleName?: string;
+  customLogoDataUrl?: string;
+}
+
 export interface MedicalTenant {
   medicalId: string;
   profile: MedicalProfile;
   allowedWhatsAppNumbers: AllowedWhatsAppNumber[];
   whatsappConfig: WhatsAppConfig;
   agentSettings: AgentSettings;
+  invoiceTemplate?: InvoiceFormatConfig;
 }
 
 // medicals/{medicalId}/inventory/{medicineId}
