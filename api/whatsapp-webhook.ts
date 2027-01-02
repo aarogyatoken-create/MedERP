@@ -385,7 +385,9 @@ async function saveChatMessage(params: {
       staffRole: params.staffRole ?? null,
       isPatient: !params.isAllowedStaff,
       unreadCount:
-        params.incrementUnread && !isDuplicateInbound ? FieldValue.increment(1) : FieldValue.increment(0),
+        params.incrementUnread && !isDuplicateInbound
+          ? FieldValue.increment(1)
+          : FieldValue.increment(0),
     }),
     { merge: true }
   );
@@ -464,7 +466,9 @@ function parseBillDraftFallback(rawText: string): ParsedBillDraft {
   const items: ParsedBillDraft['items'] = [];
 
   for (const line of rawText.split(/\r?\n/)) {
-    const m = line.match(/^\s*[-*•]?\s*([A-Za-z0-9][A-Za-z0-9\s\-]+?)\s*[-–:]\s*(\d+)\s*(?:pcs|qty|tab|tabs|strip)?\s*$/i);
+    const m = line.match(
+      /^\s*[-*•]?\s*([A-Za-z0-9][A-Za-z0-9\s\-]+?)\s*[-–:]\s*(\d+)\s*(?:pcs|qty|tab|tabs|strip)?\s*$/i
+    );
     if (m) {
       const name = m[1].trim();
       if (/^(patient|mobile|phone|mode|doctor)\b/i.test(name)) continue;
@@ -480,6 +484,20 @@ function parseBillDraftFallback(rawText: string): ParsedBillDraft {
     refillCourseLabel: null as unknown as undefined,
     items,
   };
+}
+
+function isBillingIntent(text: string): boolean {
+  const normalized = text.trim();
+  if (
+    /\b(bill|invoice|banao|banaye|qty|pcs|patient|udhari|credit|parchi|slip)\b/i.test(
+      normalized
+    )
+  ) {
+    return true;
+  }
+  return /\b[a-z]{3,}[\w\s-]{0,30}\s+\d+\s*(?:tab|tabs|tablet|cap|capsule|syr|syrup|strip|box|pcs|qty)?\b/i.test(
+    normalized
+  );
 }
 
 async function sendInteractiveOrTextReply(params: {
@@ -740,10 +758,9 @@ async function runBillingWorkflow(args: {
   accessToken: string;
 }) {
   const text = args.transcriptOrText.trim();
-  const isBillCommand = /\b(bill|invoice|banao|banaye|qty|pcs|patient)\b/i.test(text);
   const isStockQuery = /\b(stock|qty|quantity|available|batch|expiry|exp)\b/i.test(text);
 
-  if (isBillCommand && !isStockQuery) {
+  if (isBillingIntent(text) && !isStockQuery) {
     await createPendingBillDraft({
       medicalId: args.medicalId,
       from: args.from,
@@ -912,8 +929,34 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
                 );
                 const transcript =
                   typeof transcriptObj?.transcript === 'string'
-                    ? transcriptObj.transcript
-                    : '[Voice note queued for transcription]';
+                    ? transcriptObj.transcript.trim()
+                    : '';
+
+                if (!transcript) {
+                  const errReply =
+                    'Voice note clear transcribe nahi ho paya. Kripya dobara bhejein ya text me bill likhein.';
+                  const sent = await sendWhatsAppMessage({
+                    phoneNumberId,
+                    accessToken,
+                    to: senderPhone,
+                    payload: { type: 'text', text: { body: errReply } },
+                  });
+                  await saveChatMessage({
+                    medicalId,
+                    contactPhone: senderPhone,
+                    contactName,
+                    isAllowedStaff,
+                    staffRole,
+                    messageId: sent.messages?.[0]?.id || `out-${Date.now()}`,
+                    sender: 'WhatsAppAgent',
+                    text: errReply,
+                    direction: 'outbound',
+                    status: 'sent',
+                    isAiGenerated: true,
+                    agentName: 'WhatsAppAgent',
+                  });
+                  continue;
+                }
 
                 await runBillingWorkflow({
                   medicalId,
