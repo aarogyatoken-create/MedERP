@@ -50,6 +50,14 @@ interface WhatsAppWebhookPayload {
   }>;
 }
 
+type StaffRole = 'OWNER' | 'STAFF';
+
+interface AllowedNumberEntry {
+  phone?: string;
+  role?: string;
+  active?: boolean;
+}
+
 const GRAPH_VERSION = process.env.WHATSAPP_CLOUD_API_VERSION || 'v21.0';
 const VERIFY_TOKEN = process.env.WHATSAPP_VERIFY_TOKEN || 'medagent_sai_verify_2027';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
@@ -59,29 +67,41 @@ function normalizePhone(phone: string): string {
 }
 
 function getAdminDb() {
+  const envProjectId =
+    process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || undefined;
+
   if (!getApps().length) {
     const rawJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
     if (rawJson) {
       const parsed = JSON.parse(rawJson) as {
-        project_id: string;
-        client_email: string;
-        private_key: string;
+        project_id?: string;
+        projectId?: string;
+        client_email?: string;
+        clientEmail?: string;
+        private_key?: string;
+        privateKey?: string;
       };
-      initializeApp({
-        credential: cert({
-          projectId: parsed.project_id,
-          clientEmail: parsed.client_email,
-          privateKey: parsed.private_key.replace(/\\n/g, '\n'),
-        }),
-      });
+      const projectId = parsed.project_id || parsed.projectId || envProjectId;
+      const clientEmail = parsed.client_email || parsed.clientEmail;
+      const privateKey = (parsed.private_key || parsed.privateKey || '').replace(/\\n/g, '\n');
+
+      if (projectId && clientEmail && privateKey) {
+        initializeApp({
+          credential: cert({ projectId, clientEmail, privateKey }),
+          projectId,
+        });
+      } else {
+        initializeApp({ projectId });
+      }
     } else {
-      initializeApp();
+      initializeApp({ projectId: envProjectId });
     }
   }
   return getFirestore();
 }
 
 function verifyMetaSignature(req: WebhookRequest): boolean {
+  if (process.env.SKIP_WEBHOOK_SIGNATURE_CHECK === 'true') return true;
   const secret = process.env.WHATSAPP_APP_SECRET;
   if (!secret) return true;
 
@@ -154,9 +174,22 @@ export async function fetchWhatsAppMediaBytes(
   };
 }
 
+function parseAllowedStaffMap(entries: AllowedNumberEntry[] | undefined): Map<string, StaffRole> {
+  const map = new Map<string, StaffRole>();
+  for (const entry of entries || []) {
+    if (entry.active === false || !entry.phone) continue;
+    const phone = normalizePhone(entry.phone);
+    const normalizedRole = String(entry.role || '').toUpperCase();
+    const role: StaffRole = normalizedRole === 'OWNER' ? 'OWNER' : 'STAFF';
+    map.set(phone, role);
+  }
+  return map;
+}
+
 async function resolveTenantByPhoneNumberId(phoneNumberId?: string): Promise<{
   medicalId: string;
   allowedNumbers: string[];
+  staffRoles: Map<string, StaffRole>;
 }> {
   const fallbackId = process.env.DEFAULT_MEDICAL_ID || 'MED-DEMO-001';
   const db = getAdminDb();
@@ -170,25 +203,25 @@ async function resolveTenantByPhoneNumberId(phoneNumberId?: string): Promise<{
 
     if (!snap.empty) {
       const doc = snap.docs[0];
-      const data = doc.data() as {
-        allowedWhatsAppNumbers?: Array<{ phone?: string; active?: boolean }>;
+      const data = doc.data() as { allowedWhatsAppNumbers?: AllowedNumberEntry[] };
+      const staffRoles = parseAllowedStaffMap(data.allowedWhatsAppNumbers);
+      return {
+        medicalId: doc.id,
+        allowedNumbers: Array.from(staffRoles.keys()),
+        staffRoles,
       };
-      const allowed = (data.allowedWhatsAppNumbers || [])
-        .filter((n) => n.active !== false && n.phone)
-        .map((n) => normalizePhone(n.phone!));
-      return { medicalId: doc.id, allowedNumbers: allowed };
     }
   }
 
   const fallbackDoc = await db.collection('medicals').doc(fallbackId).get();
-  const data = (fallbackDoc.data() || {}) as {
-    allowedWhatsAppNumbers?: Array<{ phone?: string; active?: boolean }>;
-  };
-  const allowed = (data.allowedWhatsAppNumbers || [])
-    .filter((n) => n.active !== false && n.phone)
-    .map((n) => normalizePhone(n.phone!));
+  const data = (fallbackDoc.data() || {}) as { allowedWhatsAppNumbers?: AllowedNumberEntry[] };
+  const staffRoles = parseAllowedStaffMap(data.allowedWhatsAppNumbers);
 
-  return { medicalId: fallbackId, allowedNumbers: allowed };
+  return {
+    medicalId: fallbackId,
+    allowedNumbers: Array.from(staffRoles.keys()),
+    staffRoles,
+  };
 }
 
 async function callGeminiJson(parts: Array<Record<string, unknown>>, prompt: string) {
@@ -196,7 +229,7 @@ async function callGeminiJson(parts: Array<Record<string, unknown>>, prompt: str
   if (!apiKey) return null;
 
   const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`,
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(apiKey)}`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -219,11 +252,33 @@ async function callGeminiJson(parts: Array<Record<string, unknown>>, prompt: str
   }
 }
 
+async function callGeminiText(prompt: string): Promise<string | null> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      }),
+    }
+  );
+  if (!res.ok) return null;
+  const json = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  return json.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || null;
+}
+
 async function saveChatMessage(params: {
   medicalId: string;
   contactPhone: string;
   contactName?: string;
   isAllowedStaff: boolean;
+  staffRole?: StaffRole | null;
   messageId: string;
   sender: string;
   text: string;
@@ -250,6 +305,8 @@ async function saveChatMessage(params: {
       lastMessage: params.text.slice(0, 140),
       lastTimestamp: now,
       isAllowedStaff: params.isAllowedStaff,
+      staffRole: params.staffRole ?? null,
+      isPatient: !params.isAllowedStaff,
       unreadCount: params.incrementUnread ? FieldValue.increment(1) : 0,
     },
     { merge: true }
@@ -271,10 +328,51 @@ async function saveChatMessage(params: {
   );
 }
 
+async function lookupInventoryStock(medicalId: string, rawQuery: string): Promise<string> {
+  const db = getAdminDb();
+  const snap = await db.collection('medicals').doc(medicalId).collection('inventory').get();
+  if (snap.empty) {
+    return `Inventory empty for ${medicalId}.`;
+  }
+
+  const cleaned = rawQuery
+    .replace(/\b(stock|qty|quantity|available|batch|expiry|exp|rate|price|tab|tablet|cap|capsule|syr|syrup|ka|ki|ke|hai|batao|check)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+  const tokens = cleaned.split(' ').filter((t) => t.length >= 2);
+  const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Record<string, unknown>) }));
+
+  const matches = items
+    .filter((m) => {
+      const hay = `${m.name || ''} ${m.salt || ''} ${m.batchNo || ''}`.toLowerCase();
+      if (!tokens.length) return true;
+      return tokens.some((tok) => hay.includes(tok));
+    })
+    .slice(0, 4);
+
+  if (!matches.length) {
+    return `No matching stock found for "${rawQuery}" in ${medicalId}.`;
+  }
+
+  return matches
+    .map((m) => {
+      const name = String(m.name || m.id);
+      const qty = Number(m.stockQty ?? 0);
+      const batch = String(m.batchNo || '-');
+      const exp = String(m.expiryDate || '-');
+      const rate = m.sellingRate ?? m.mrp ?? '-';
+      return `📦 *${name}*\n• Stock: ${qty} | Batch: ${batch}\n• Exp: ${exp} | Rate: ₹${rate}`;
+    })
+    .join('\n\n');
+}
+
 async function runPurchaseBillOcrWorkflow(args: {
   medicalId: string;
   from: string;
   contactName?: string;
+  staffRole: StaffRole;
   imageId: string;
   caption?: string;
   phoneNumberId: string;
@@ -331,6 +429,7 @@ async function runPurchaseBillOcrWorkflow(args: {
     contactPhone: args.from,
     contactName: args.contactName,
     isAllowedStaff: true,
+    staffRole: args.staffRole,
     messageId: sent.messages?.[0]?.id || `out-${Date.now()}`,
     sender: 'WhatsAppAgent',
     text: replyText,
@@ -345,11 +444,21 @@ async function runBillingWorkflow(args: {
   medicalId: string;
   from: string;
   contactName?: string;
+  staffRole: StaffRole;
   transcriptOrText: string;
   phoneNumberId: string;
   accessToken: string;
 }) {
-  const replyText = `BillingAgent received: "${args.transcriptOrText}". Logged for ${args.medicalId}.`;
+  const isStockQuery = /\b(stock|qty|quantity|available|batch|expiry|exp)\b/i.test(
+    args.transcriptOrText
+  );
+
+  const replyText = isStockQuery
+    ? await lookupInventoryStock(args.medicalId, args.transcriptOrText)
+    : (await callGeminiText(
+        `You are MedAgent ERP WhatsApp assistant for pharmacy ${args.medicalId}. Reply briefly and helpfully in Hinglish/English to ${args.staffRole}: "${args.transcriptOrText}"`
+      )) || `BillingAgent received: "${args.transcriptOrText}". Logged for ${args.medicalId}.`;
+
   const sent = await sendWhatsAppMessage({
     phoneNumberId: args.phoneNumberId,
     accessToken: args.accessToken,
@@ -362,13 +471,14 @@ async function runBillingWorkflow(args: {
     contactPhone: args.from,
     contactName: args.contactName,
     isAllowedStaff: true,
+    staffRole: args.staffRole,
     messageId: sent.messages?.[0]?.id || `out-${Date.now()}`,
-    sender: 'BillingAgent',
+    sender: isStockQuery ? 'StockAgent' : 'BillingAgent',
     text: replyText,
     direction: 'outbound',
     status: 'sent',
     isAiGenerated: true,
-    agentName: 'BillingAgent',
+    agentName: isStockQuery ? 'StockAgent' : 'BillingAgent',
   });
 }
 
@@ -401,7 +511,8 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
       for (const entry of body.entry || []) {
         for (const change of entry.changes || []) {
           const phoneNumberId = change.value.metadata?.phone_number_id || '';
-          const { medicalId, allowedNumbers } = await resolveTenantByPhoneNumberId(phoneNumberId);
+          const { medicalId, allowedNumbers, staffRoles } =
+            await resolveTenantByPhoneNumberId(phoneNumberId);
           const contactsMap = new Map(
             (change.value.contacts || []).map((c) => [normalizePhone(c.wa_id), c.profile?.name])
           );
@@ -421,7 +532,8 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
           for (const msg of change.value.messages || []) {
             const senderPhone = normalizePhone(msg.from);
             const contactName = contactsMap.get(senderPhone);
-            const isAllowedStaff = allowedNumbers.includes(senderPhone);
+            const staffRole = staffRoles.get(senderPhone) || null;
+            const isAllowedStaff = allowedNumbers.includes(senderPhone) && staffRole !== null;
 
             const inboundText =
               msg.type === 'text'
@@ -437,6 +549,7 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
               contactPhone: senderPhone,
               contactName,
               isAllowedStaff,
+              staffRole,
               messageId: msg.id,
               sender: senderPhone,
               text: inboundText,
@@ -470,13 +583,14 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
               continue;
             }
 
-            if (!isAllowedStaff || !accessToken) continue;
+            if (!isAllowedStaff || !staffRole || !accessToken) continue;
 
             if (msg.type === 'image' && msg.image?.id) {
               await runPurchaseBillOcrWorkflow({
                 medicalId,
                 from: senderPhone,
                 contactName,
+                staffRole,
                 imageId: msg.image.id,
                 caption: msg.image.caption,
                 phoneNumberId,
@@ -497,6 +611,7 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
                 medicalId,
                 from: senderPhone,
                 contactName,
+                staffRole,
                 transcriptOrText: transcript,
                 phoneNumberId,
                 accessToken,
@@ -506,6 +621,7 @@ export default async function handler(req: WebhookRequest, res: WebhookResponse)
                 medicalId,
                 from: senderPhone,
                 contactName,
+                staffRole,
                 transcriptOrText: msg.text.body,
                 phoneNumberId,
                 accessToken,
