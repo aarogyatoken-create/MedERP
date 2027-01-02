@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  CloudUpload,
   Copy,
   KeyRound,
   Plus,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useERP } from '../context/ERPContext';
 import { isFirebaseConfigured } from '../lib/firebase';
+import { syncLocalDatasetToFirestore } from '../lib/syncLocalToFirestore';
 import type { PrinterType, StaffRole } from '../types/erp';
 
 export const SettingsPage: React.FC = () => {
@@ -31,6 +33,7 @@ export const SettingsPage: React.FC = () => {
   const [newName, setNewName] = useState('');
   const [newRole, setNewRole] = useState<StaffRole>('STAFF');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [syncingToCloud, setSyncingToCloud] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -58,13 +61,52 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const handleSyncLocalToFirebase = async () => {
+    if (!isFirebaseConfigured) {
+      pushToast({
+        title: 'Firebase not configured',
+        description: 'Add VITE_FIREBASE_* keys first',
+        tone: 'warning',
+      });
+      return;
+    }
+
+    setSyncingToCloud(true);
+    try {
+      const res = await syncLocalDatasetToFirestore(medicalId, dataset);
+      if (res.ok) {
+        pushToast({
+          title: 'Local data shifted to Firebase',
+          description: `Inv: ${res.counts.inventory ?? 0} • Bills: ${res.counts.bills ?? 0} • Chats: ${res.counts.whatsapp_chats ?? 0}`,
+          tone: 'success',
+        });
+      } else {
+        pushToast({
+          title: 'Firebase sync failed',
+          description: res.error || 'Check Firestore rules/auth',
+          tone: 'error',
+        });
+      }
+    } catch (err) {
+      pushToast({
+        title: 'Firebase sync error',
+        description: err instanceof Error ? err.message : 'Unexpected failure',
+        tone: 'error',
+      });
+    } finally {
+      setSyncingToCloud(false);
+    }
+  };
+
   const handleAddStaff = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = newPhone.replace(/\D/g, '');
     const trimmedName = newName.trim();
     if (cleaned.length < 10 || !trimmedName) return;
 
-    const alreadyExists = tenant.allowedWhatsAppNumbers.some((n) => n.phone === cleaned);
+    const alreadyExists = tenant.allowedWhatsAppNumbers.some(
+      (n) => n.phone.replace(/\D/g, '') === cleaned
+    );
     addAllowedNumber({
       phone: cleaned,
       name: trimmedName,
@@ -117,14 +159,25 @@ export const SettingsPage: React.FC = () => {
             <strong>{isFirebaseConfigured ? 'Live Firebase Connected' : 'Local Demo Persistence (Add .env keys for live Firestore)'}</strong>
           </p>
         </div>
-        <button
-          type="button"
-          onClick={resetDemoData}
-          className="flex items-center gap-1.5 rounded-xl border border-teal-300 bg-white px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100"
-        >
-          <RefreshCcw className="h-3.5 w-3.5" />
-          Reset Demo Data
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={syncingToCloud}
+            onClick={handleSyncLocalToFirebase}
+            className="flex items-center gap-1.5 rounded-xl bg-teal-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-700 disabled:opacity-60"
+          >
+            <CloudUpload className="h-3.5 w-3.5" />
+            {syncingToCloud ? 'Syncing...' : 'Sync to Firebase'}
+          </button>
+          <button
+            type="button"
+            onClick={resetDemoData}
+            className="flex items-center gap-1.5 rounded-xl border border-teal-300 bg-white px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100"
+          >
+            <RefreshCcw className="h-3.5 w-3.5" />
+            Reset Demo Data
+          </button>
+        </div>
       </section>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
